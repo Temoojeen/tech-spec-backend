@@ -56,23 +56,21 @@ func main() {
 	// Создаем репозитории
 	userRepo := repository.NewUserRepository(db)
 	orgRepo := repository.NewOrganizationRepository(db)
-	objectRepo := repository.NewObjectRepository(db) // Добавлено
+	objectRepo := repository.NewObjectRepository(db)
 	tcRepo := repository.NewTechnicalConditionRepository(db)
 
 	// Создаем обработчики
 	authHandler := handlers.NewAuthHandler(userRepo)
 	userHandler := handlers.NewUserHandler(userRepo)
 	orgHandler := handlers.NewOrganizationHandler(orgRepo)
-	objectHandler := handlers.NewObjectHandler(objectRepo) // Добавлено
-	tcHandler := handlers.NewTechnicalConditionHandler(tcRepo, orgRepo)
+	objectHandler := handlers.NewObjectHandler(objectRepo)
+	tcHandler := handlers.NewTechnicalConditionHandler(tcRepo, orgRepo, objectRepo)
 
-	// Запускаем периодическое обновление статусов ТУ
 	// Запускаем периодическое обновление статусов ТУ
 	go func() {
-		ticker := time.NewTicker(1 * time.Hour) // Проверка каждый час
+		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 
-		// Используем for range для итерации по каналу ticker.C
 		for range ticker.C {
 			log.Println("🔄 Проверка и обновление статусов ТУ...")
 			if err := tcRepo.UpdateExpiredStatus(); err != nil {
@@ -85,7 +83,7 @@ func main() {
 
 	// Настраиваем роутер Gin
 	router := gin.Default()
-	router.RedirectTrailingSlash = false // ✅ отключаем редирект слэшей
+	router.RedirectTrailingSlash = false
 
 	// Настраиваем CORS для фронтенда
 	router.Use(cors.New(cors.Config{
@@ -106,9 +104,6 @@ func main() {
 	api := router.Group("/api")
 	{
 		api.POST("/auth/login", authHandler.Login)
-
-		// Защищенные маршруты
-		// В main.go, в секции с защищенными маршрутами:
 
 		// Защищенные маршруты
 		protected := api.Group("/")
@@ -141,11 +136,10 @@ func main() {
 			// Объекты - все могут читать, только админ может изменять
 			objects := protected.Group("/objects")
 			{
-				// GET запросы доступны всем авторизованным пользователям
 				objects.GET("/", objectHandler.GetAllObjects)
 				objects.GET("/:id", objectHandler.GetObjectByID)
+				objects.GET("/:id/stats", objectHandler.GetObjectStats)
 
-				// Изменение объектов только для админа
 				objects.POST("/", middleware.AdminMiddleware(), objectHandler.CreateObject)
 				objects.PUT("/:id", middleware.AdminMiddleware(), objectHandler.UpdateObject)
 				objects.DELETE("/:id", middleware.AdminMiddleware(), objectHandler.DeleteObject)
@@ -161,12 +155,12 @@ func main() {
 				tc.DELETE("/:id", middleware.AdminMiddleware(), tcHandler.DeleteTC)
 			}
 		}
+	}
 
-		// Запускаем сервер
-		log.Printf("🚀 Сервер запущен на порту %s", config.AppConfig.ServerPort)
-		if err := router.Run(":" + config.AppConfig.ServerPort); err != nil {
-			log.Fatal("Ошибка при запуске сервера:", err)
-		}
+	// Запускаем сервер
+	log.Printf("🚀 Сервер запущен на порту %s", config.AppConfig.ServerPort)
+	if err := router.Run(":" + config.AppConfig.ServerPort); err != nil {
+		log.Fatal("Ошибка при запуске сервера:", err)
 	}
 }
 
@@ -195,17 +189,22 @@ func createTablesIfNotExist(db *sql.DB) error {
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);`
+
 	objectsTable := `
 CREATE TABLE IF NOT EXISTS objects (
     id SERIAL PRIMARY KEY,
     name VARCHAR(200) UNIQUE NOT NULL,
     type VARCHAR(50) NOT NULL CHECK (type IN ('substation', 'tp', 'kru')),
-    max_power_mw DECIMAL(10, 2),
-    max_power_kw DECIMAL(10, 2),
+    resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('electricity', 'water')),
+    max_power_electricity_mw DECIMAL(10, 2),
+    max_power_electricity_kw DECIMAL(10, 2),
+    max_power_water_m3h DECIMAL(10, 2),
+    max_power_water_m3d DECIMAL(10, 2),
     description TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );`
+
 	technicalConditionsTable := `
 CREATE TABLE IF NOT EXISTS technical_conditions (
     id SERIAL PRIMARY KEY,
@@ -214,7 +213,8 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
     tc_type VARCHAR(20) NOT NULL CHECK (tc_type IN ('temporary', 'permanent')),
     resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('electricity', 'water')),
     tc_number VARCHAR(50) NOT NULL,
-    power_amount DECIMAL(10, 2),
+    power_amount DECIMAL(10, 2) NOT NULL,
+    power_unit VARCHAR(10) NOT NULL CHECK (power_unit IN ('kw', 'mw', 'm3h', 'm3d')),
     issue_date DATE NOT NULL,
     expiry_date DATE,
     status VARCHAR(20) DEFAULT 'active' CHECK (status IN ('active', 'expired', 'cancelled')),
@@ -227,9 +227,11 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
 
 	indexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_tc_organization ON technical_conditions(organization_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_tc_object ON technical_conditions(object_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_tc_resource_type ON technical_conditions(resource_type);`,
 		`CREATE INDEX IF NOT EXISTS idx_tc_type ON technical_conditions(tc_type);`,
 		`CREATE INDEX IF NOT EXISTS idx_tc_dates ON technical_conditions(issue_date, expiry_date);`,
+		`CREATE INDEX IF NOT EXISTS idx_objects_resource_type ON objects(resource_type);`,
 	}
 
 	tables := []string{usersTable, organizationsTable, objectsTable, technicalConditionsTable}
@@ -252,7 +254,7 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
 // --- Создание администратора ---
 func createDefaultAdmin(db *sql.DB) error {
 	var count int
-	err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE email = 'tc_admin@sez.com' OR username = 'ts_admin'`).Scan(&count)
+	err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE email = 'tc_admin@sez.com' OR username = 'tc_admin'`).Scan(&count)
 	if err != nil {
 		return err
 	}
