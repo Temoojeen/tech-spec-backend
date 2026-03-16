@@ -12,14 +12,13 @@ import (
 type TechnicalConditionHandler struct {
 	tcRepo     *repository.TechnicalConditionRepository
 	orgRepo    *repository.OrganizationRepository
-	objectRepo *repository.ObjectRepository // Добавлено
+	objectRepo *repository.ObjectRepository
 }
 
-// Обновляем конструктор
 func NewTechnicalConditionHandler(
 	tcRepo *repository.TechnicalConditionRepository,
 	orgRepo *repository.OrganizationRepository,
-	objectRepo *repository.ObjectRepository, // Добавляем параметр
+	objectRepo *repository.ObjectRepository,
 ) *TechnicalConditionHandler {
 	return &TechnicalConditionHandler{
 		tcRepo:     tcRepo,
@@ -60,7 +59,7 @@ func (h *TechnicalConditionHandler) CreateTC(c *gin.Context) {
 	}
 
 	// Проверяем соответствие единицы измерения типу ресурса
-	if !models.ValidateTCPUponit(req.ResourceType, req.PowerUnit) {
+	if !models.ValidateTCPowerUnit(req.ResourceType, req.PowerUnit) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "Недопустимая единица измерения для данного типа ресурса",
 		})
@@ -70,6 +69,23 @@ func (h *TechnicalConditionHandler) CreateTC(c *gin.Context) {
 	// Для временных ТУ проверяем наличие даты окончания
 	if req.TCType == "temporary" && req.ExpiryDate == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Для временных ТУ необходимо указать дату окончания"})
+		return
+	}
+
+	// Проверяем, что объект не является подстанцией (ТУ выдаются на ячейки ТП/КРУ)
+	if object.Type == "substation" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "ТУ нельзя выдать напрямую на подстанцию. Выберите ТП или КРУ",
+		})
+		return
+	}
+
+	// Проверяем, что номер ячейки в допустимых пределах
+	if req.CellNumber < 1 || req.CellNumber > object.TotalCells {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":           "Недопустимый номер ячейки",
+			"available_range": []int{1, object.TotalCells},
+		})
 		return
 	}
 
@@ -94,10 +110,26 @@ func (h *TechnicalConditionHandler) CreateTC(c *gin.Context) {
 		return
 	}
 
+	// Проверяем, свободна ли ячейка
+	existingTC, err := h.tcRepo.GetByCellNumber(req.ObjectID, req.CellNumber)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при проверке ячейки"})
+		return
+	}
+	if existingTC != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":       "Ячейка уже занята",
+			"cell":        req.CellNumber,
+			"tc_number":   existingTC.TCNumber,
+			"expiry_date": existingTC.ExpiryDate,
+		})
+		return
+	}
+
 	userID := c.GetInt("userID")
 	tc, err := h.tcRepo.Create(&req, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при создании ТУ"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -195,16 +227,33 @@ func (h *TechnicalConditionHandler) UpdateTC(c *gin.Context) {
 	}
 
 	// Проверяем единицы измерения
-	if !models.ValidateTCPUponit(req.ResourceType, req.PowerUnit) {
+	if !models.ValidateTCPowerUnit(req.ResourceType, req.PowerUnit) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "Недопустимая единица измерения для данного типа ресурса",
 		})
 		return
 	}
 
+	// Проверяем, что объект не является подстанцией
+	if object.Type == "substation" {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "ТУ нельзя выдать напрямую на подстанцию. Выберите ТП или КРУ",
+		})
+		return
+	}
+
+	// Проверяем, что номер ячейки в допустимых пределах
+	if req.CellNumber < 1 || req.CellNumber > object.TotalCells {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":           "Недопустимый номер ячейки",
+			"available_range": []int{1, object.TotalCells},
+		})
+		return
+	}
+
 	tc, err := h.tcRepo.Update(id, &req)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при обновлении ТУ"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -221,7 +270,7 @@ func (h *TechnicalConditionHandler) DeleteTC(c *gin.Context) {
 
 	err = h.tcRepo.Delete(id)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при удалении ТУ"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -273,6 +322,67 @@ func (h *TechnicalConditionHandler) GetObjectTC(c *gin.Context) {
 	c.JSON(http.StatusOK, tcs)
 }
 
+// GetCellInfo - получение информации о ячейке
+func (h *TechnicalConditionHandler) GetCellInfo(c *gin.Context) {
+	objectID, err := strconv.Atoi(c.Param("objectId"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Неверный ID объекта"})
+		return
+	}
+
+	cellNumber, err := strconv.Atoi(c.Param("cellNumber"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Неверный номер ячейки"})
+		return
+	}
+
+	// Проверяем существование объекта
+	object, err := h.objectRepo.GetByID(objectID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Объект не найден"})
+		return
+	}
+
+	// Проверяем, что ячейка существует
+	if cellNumber < 1 || cellNumber > object.TotalCells {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":           "Ячейка не существует",
+			"available_range": []int{1, object.TotalCells},
+		})
+		return
+	}
+
+	// Получаем ТУ на этой ячейке (если есть)
+	tc, err := h.tcRepo.GetByCellNumber(objectID, cellNumber)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении информации о ячейке"})
+		return
+	}
+
+	if tc == nil {
+		c.JSON(http.StatusOK, gin.H{
+			"object_id":   objectID,
+			"object_name": object.Name,
+			"cell_number": cellNumber,
+			"status":      "free",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"object_id":    objectID,
+		"object_name":  object.Name,
+		"cell_number":  cellNumber,
+		"status":       "occupied",
+		"tc_id":        tc.ID,
+		"tc_number":    tc.TCNumber,
+		"organization": tc.Organization,
+		"power_amount": tc.PowerAmount,
+		"power_unit":   tc.PowerUnit,
+		"expiry_date":  tc.ExpiryDate,
+	})
+}
+
 // CheckPowerAvailability - проверка доступности мощности
 func (h *TechnicalConditionHandler) CheckPowerAvailability(c *gin.Context) {
 	objectID, err := strconv.Atoi(c.Query("object_id"))
@@ -295,9 +405,13 @@ func (h *TechnicalConditionHandler) CheckPowerAvailability(c *gin.Context) {
 		return
 	}
 
+	// Также получаем информацию о свободных ячейках
+	availableCells, _ := h.objectRepo.GetAvailableCells(objectID)
+
 	c.JSON(http.StatusOK, gin.H{
-		"available":  available,
-		"free_power": freePower,
-		"unit":       models.GetUnitDisplayName(powerUnit),
+		"available":       available,
+		"free_power":      freePower,
+		"unit":            models.GetUnitDisplayName(powerUnit),
+		"available_cells": availableCells,
 	})
 }

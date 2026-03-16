@@ -17,26 +17,53 @@ func NewTechnicalConditionRepository(db *sql.DB) *TechnicalConditionRepository {
 
 // Create - создание ТУ
 func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, createdBy int) (*models.TechnicalCondition, error) {
+	// Проверяем, свободна ли ячейка
+	var occupied int
+	err := r.db.QueryRow(`
+		SELECT COUNT(*) FROM technical_conditions 
+		WHERE object_id = $1 AND cell_number = $2 AND status = 'active'
+	`, tc.ObjectID, tc.CellNumber).Scan(&occupied)
+
+	if err != nil {
+		return nil, fmt.Errorf("ошибка при проверке ячейки: %w", err)
+	}
+
+	if occupied > 0 {
+		return nil, fmt.Errorf("ячейка %d уже занята", tc.CellNumber)
+	}
+
+	// Проверяем, что ячейка существует в объекте
+	var totalCells int
+	err = r.db.QueryRow(`SELECT total_cells FROM objects WHERE id = $1`, tc.ObjectID).Scan(&totalCells)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка при проверке объекта: %w", err)
+	}
+
+	if tc.CellNumber > totalCells {
+		return nil, fmt.Errorf("ячейка %d не существует. Доступны ячейки 1-%d", tc.CellNumber, totalCells)
+	}
+
 	var condition models.TechnicalCondition
 	query := `
         INSERT INTO technical_conditions 
-        (organization_id, object_id, tc_type, resource_type, tc_number, 
+        (organization_id, object_id, cell_number, tc_type, resource_type, tc_number, 
          power_amount, power_unit, issue_date, expiry_date, document_link, notes, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        RETURNING id, organization_id, object_id, tc_type, resource_type, tc_number, 
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        RETURNING id, organization_id, object_id, cell_number, tc_type, resource_type, tc_number, 
                   power_amount, power_unit, issue_date, expiry_date, status, 
                   document_link, notes, created_by, created_at, updated_at
     `
 
-	err := r.db.QueryRow(
+	err = r.db.QueryRow(
 		query,
 		tc.OrganizationID,
 		tc.ObjectID,
+		tc.CellNumber,
 		tc.TCType,
 		tc.ResourceType,
 		tc.TCNumber,
 		tc.PowerAmount,
-		tc.PowerUnit, // Добавлено поле power_unit
+		tc.PowerUnit,
 		tc.IssueDate,
 		tc.ExpiryDate,
 		tc.DocumentLink,
@@ -46,11 +73,12 @@ func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, create
 		&condition.ID,
 		&condition.OrganizationID,
 		&condition.ObjectID,
+		&condition.CellNumber,
 		&condition.TCType,
 		&condition.ResourceType,
 		&condition.TCNumber,
 		&condition.PowerAmount,
-		&condition.PowerUnit, // Добавлено поле power_unit
+		&condition.PowerUnit,
 		&condition.IssueDate,
 		&condition.ExpiryDate,
 		&condition.Status,
@@ -83,7 +111,7 @@ func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, create
 	return &condition, nil
 }
 
-// GetAll - получение всех ТУ с фильтрацией (ОБНОВЛЕННЫЙ МЕТОД)
+// GetAll - получение всех ТУ с фильтрацией
 func (r *TechnicalConditionRepository) GetAll(filter *models.TCFilter) ([]models.TechnicalCondition, error) {
 	// Сначала обновляем статусы просроченных ТУ
 	r.UpdateExpiredStatus()
@@ -92,6 +120,7 @@ func (r *TechnicalConditionRepository) GetAll(filter *models.TCFilter) ([]models
         SELECT 
             tc.id, tc.organization_id, o.name as organization_name, 
             tc.object_id, obj.name as object_name, obj.type as object_type,
+            tc.cell_number,
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
@@ -160,10 +189,11 @@ func (r *TechnicalConditionRepository) GetAll(filter *models.TCFilter) ([]models
 		query += fmt.Sprintf(` AND (
 			LOWER(o.name) LIKE $%d OR 
 			LOWER(tc.tc_number) LIKE $%d OR 
-			LOWER(obj.name) LIKE $%d
-		)`, argCount, argCount+1, argCount+2)
-		args = append(args, searchTerm, searchTerm, searchTerm)
-		argCount += 3
+			LOWER(obj.name) LIKE $%d OR
+			CAST(tc.cell_number AS TEXT) LIKE $%d
+		)`, argCount, argCount+1, argCount+2, argCount+3)
+		args = append(args, searchTerm, searchTerm, searchTerm, searchTerm)
+		argCount += 4
 	}
 
 	query += " ORDER BY tc.issue_date DESC"
@@ -184,6 +214,7 @@ func (r *TechnicalConditionRepository) GetAll(filter *models.TCFilter) ([]models
 			&tc.ObjectID,
 			&tc.ObjectName,
 			&tc.ObjectType,
+			&tc.CellNumber,
 			&tc.TCType,
 			&tc.ResourceType,
 			&tc.TCNumber,
@@ -217,6 +248,7 @@ func (r *TechnicalConditionRepository) GetByID(id int) (*models.TechnicalConditi
         SELECT 
             tc.id, tc.organization_id, o.name as organization_name, 
             tc.object_id, obj.name as object_name, obj.type as object_type,
+            tc.cell_number,
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
@@ -235,6 +267,7 @@ func (r *TechnicalConditionRepository) GetByID(id int) (*models.TechnicalConditi
 		&tc.ObjectID,
 		&tc.ObjectName,
 		&tc.ObjectType,
+		&tc.CellNumber,
 		&tc.TCType,
 		&tc.ResourceType,
 		&tc.TCNumber,
@@ -276,25 +309,102 @@ func (r *TechnicalConditionRepository) GetByOrganizationID(organizationID int) (
 	return r.GetAll(filter)
 }
 
+// GetByCellNumber - получение ТУ по номеру ячейки
+func (r *TechnicalConditionRepository) GetByCellNumber(objectID int, cellNumber int) (*models.TechnicalCondition, error) {
+	var tc models.TechnicalCondition
+	query := `
+        SELECT 
+            tc.id, tc.organization_id, o.name as organization_name, 
+            tc.object_id, obj.name as object_name, obj.type as object_type,
+            tc.cell_number,
+            tc.tc_type, tc.resource_type, tc.tc_number, 
+            tc.power_amount, tc.power_unit,
+            tc.issue_date, tc.expiry_date, tc.status, 
+            tc.document_link, tc.notes,
+            tc.created_by, tc.created_at, tc.updated_at
+        FROM technical_conditions tc
+        JOIN organizations o ON tc.organization_id = o.id
+        LEFT JOIN objects obj ON tc.object_id = obj.id
+        WHERE tc.object_id = $1 AND tc.cell_number = $2 AND tc.status = 'active'
+    `
+
+	err := r.db.QueryRow(query, objectID, cellNumber).Scan(
+		&tc.ID,
+		&tc.OrganizationID,
+		&tc.Organization,
+		&tc.ObjectID,
+		&tc.ObjectName,
+		&tc.ObjectType,
+		&tc.CellNumber,
+		&tc.TCType,
+		&tc.ResourceType,
+		&tc.TCNumber,
+		&tc.PowerAmount,
+		&tc.PowerUnit,
+		&tc.IssueDate,
+		&tc.ExpiryDate,
+		&tc.Status,
+		&tc.DocumentLink,
+		&tc.Notes,
+		&tc.CreatedBy,
+		&tc.CreatedAt,
+		&tc.UpdatedAt,
+	)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil // Ячейка свободна
+		}
+		return nil, fmt.Errorf("ошибка при получении ТУ по ячейке: %w", err)
+	}
+
+	return &tc, nil
+}
+
 // Update - обновление ТУ
 func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest) (*models.TechnicalCondition, error) {
+	// Проверяем, свободна ли новая ячейка (если она изменилась)
+	var currentCell int
+	err := r.db.QueryRow(`SELECT cell_number FROM technical_conditions WHERE id = $1`, id).Scan(&currentCell)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка при получении текущей ячейки: %w", err)
+	}
+
+	if currentCell != tc.CellNumber {
+		// Проверяем, свободна ли новая ячейка
+		var occupied int
+		err = r.db.QueryRow(`
+			SELECT COUNT(*) FROM technical_conditions 
+			WHERE object_id = $1 AND cell_number = $2 AND status = 'active' AND id != $3
+		`, tc.ObjectID, tc.CellNumber, id).Scan(&occupied)
+
+		if err != nil {
+			return nil, fmt.Errorf("ошибка при проверке ячейки: %w", err)
+		}
+
+		if occupied > 0 {
+			return nil, fmt.Errorf("ячейка %d уже занята", tc.CellNumber)
+		}
+	}
+
 	var condition models.TechnicalCondition
 	query := `
         UPDATE technical_conditions 
-        SET organization_id = $1, object_id = $2, tc_type = $3, 
-            resource_type = $4, tc_number = $5, power_amount = $6, 
-            power_unit = $7, issue_date = $8, expiry_date = $9, 
-            document_link = $10, notes = $11, updated_at = CURRENT_TIMESTAMP
-        WHERE id = $12
-        RETURNING id, organization_id, object_id, tc_type, resource_type, tc_number, 
+        SET organization_id = $1, object_id = $2, cell_number = $3, tc_type = $4, 
+            resource_type = $5, tc_number = $6, power_amount = $7, 
+            power_unit = $8, issue_date = $9, expiry_date = $10, 
+            document_link = $11, notes = $12, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $13
+        RETURNING id, organization_id, object_id, cell_number, tc_type, resource_type, tc_number, 
                   power_amount, power_unit, issue_date, expiry_date, status, 
                   document_link, notes, created_by, created_at, updated_at
     `
 
-	err := r.db.QueryRow(
+	err = r.db.QueryRow(
 		query,
 		tc.OrganizationID,
 		tc.ObjectID,
+		tc.CellNumber,
 		tc.TCType,
 		tc.ResourceType,
 		tc.TCNumber,
@@ -309,6 +419,7 @@ func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest
 		&condition.ID,
 		&condition.OrganizationID,
 		&condition.ObjectID,
+		&condition.CellNumber,
 		&condition.TCType,
 		&condition.ResourceType,
 		&condition.TCNumber,
@@ -424,7 +535,7 @@ func (r *TechnicalConditionRepository) GetStats() (*models.TCStats, error) {
 		return nil, fmt.Errorf("ошибка при подсчете по водоснабжению: %w", err)
 	}
 
-	// Суммарная мощность в кВт (конвертируем МВт в кВт)
+	// Суммарная мощность в кВт
 	err = r.db.QueryRow(`
         SELECT COALESCE(SUM(
             CASE 
@@ -438,7 +549,7 @@ func (r *TechnicalConditionRepository) GetStats() (*models.TCStats, error) {
 		return nil, fmt.Errorf("ошибка при подсчете суммарной мощности: %w", err)
 	}
 
-	// Суммарная мощность в м³/ч (конвертируем м³/сут в м³/ч)
+	// Суммарная мощность в м³/ч
 	err = r.db.QueryRow(`
         SELECT COALESCE(SUM(
             CASE 
@@ -461,6 +572,7 @@ func (r *TechnicalConditionRepository) GetExpiringTC(days int) ([]models.Technic
         SELECT 
             tc.id, tc.organization_id, o.name as organization_name, 
             tc.object_id, obj.name as object_name, obj.type as object_type,
+            tc.cell_number,
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
@@ -491,6 +603,7 @@ func (r *TechnicalConditionRepository) GetExpiringTC(days int) ([]models.Technic
 			&tc.ObjectID,
 			&tc.ObjectName,
 			&tc.ObjectType,
+			&tc.CellNumber,
 			&tc.TCType,
 			&tc.ResourceType,
 			&tc.TCNumber,

@@ -22,17 +22,17 @@ func (r *ObjectRepository) Create(req *models.CreateObjectRequest) (*models.Obje
 	var object models.Object
 	query := `
         INSERT INTO objects (
-            name, type, resource_type, 
+            name, type, resource_type, parent_id,
             max_power_electricity_mw, max_power_electricity_kw,
             max_power_water_m3h, max_power_water_m3d,
-            description
+            total_cells, description
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING 
-            id, name, type, resource_type,
+            id, name, type, resource_type, parent_id,
             max_power_electricity_mw, max_power_electricity_kw,
             max_power_water_m3h, max_power_water_m3d,
-            description, created_at, updated_at
+            total_cells, description, created_at, updated_at
     `
 
 	err := r.db.QueryRow(
@@ -40,20 +40,24 @@ func (r *ObjectRepository) Create(req *models.CreateObjectRequest) (*models.Obje
 		req.Name,
 		req.Type,
 		req.ResourceType,
-		mw,  // max_power_electricity_mw
-		kw,  // max_power_electricity_kw
-		m3h, // max_power_water_m3h
-		m3d, // max_power_water_m3d
+		req.ParentID,
+		mw,
+		kw,
+		m3h,
+		m3d,
+		req.TotalCells,
 		req.Description,
 	).Scan(
 		&object.ID,
 		&object.Name,
 		&object.Type,
 		&object.ResourceType,
+		&object.ParentID,
 		&object.MaxPowerElectricityMW,
 		&object.MaxPowerElectricityKW,
 		&object.MaxPowerWaterM3H,
 		&object.MaxPowerWaterM3D,
+		&object.TotalCells,
 		&object.Description,
 		&object.CreatedAt,
 		&object.UpdatedAt,
@@ -70,12 +74,18 @@ func (r *ObjectRepository) Create(req *models.CreateObjectRequest) (*models.Obje
 func (r *ObjectRepository) GetAll() ([]models.Object, error) {
 	rows, err := r.db.Query(`
         SELECT 
-            id, name, type, resource_type,
+            id, name, type, resource_type, parent_id,
             max_power_electricity_mw, max_power_electricity_kw,
             max_power_water_m3h, max_power_water_m3d,
-            description, created_at, updated_at
+            total_cells, description, created_at, updated_at
         FROM objects 
-        ORDER BY name
+        ORDER BY 
+            CASE 
+                WHEN type = 'substation' THEN 1
+                WHEN type = 'tp' THEN 2
+                ELSE 3
+            END,
+            name
     `)
 	if err != nil {
 		return nil, fmt.Errorf("ошибка при получении списка объектов: %w", err)
@@ -90,10 +100,12 @@ func (r *ObjectRepository) GetAll() ([]models.Object, error) {
 			&obj.Name,
 			&obj.Type,
 			&obj.ResourceType,
+			&obj.ParentID,
 			&obj.MaxPowerElectricityMW,
 			&obj.MaxPowerElectricityKW,
 			&obj.MaxPowerWaterM3H,
 			&obj.MaxPowerWaterM3D,
+			&obj.TotalCells,
 			&obj.Description,
 			&obj.CreatedAt,
 			&obj.UpdatedAt,
@@ -107,15 +119,45 @@ func (r *ObjectRepository) GetAll() ([]models.Object, error) {
 	return objects, nil
 }
 
+// GetAllWithStats - получение всех объектов со статистикой (для отображения)
+func (r *ObjectRepository) GetAllWithStats() ([]models.ObjectWithStats, error) {
+	objects, err := r.GetAll()
+	if err != nil {
+		return nil, err
+	}
+
+	var result []models.ObjectWithStats
+	for _, obj := range objects {
+		stats, err := r.GetObjectStats(obj.ID)
+		if err != nil {
+			// Если ошибка, пропускаем этот объект
+			continue
+		}
+
+		occupiedCells, availableCells := r.getCellStats(obj.ID, obj.TotalCells)
+
+		result = append(result, models.ObjectWithStats{
+			Object:         obj,
+			AvailableCells: availableCells,
+			OccupiedCells:  occupiedCells,
+			OccupiedPower:  stats.IssuedPower,
+			FreePower:      stats.FreePower,
+			FreePowerUnit:  stats.DisplayUnit,
+		})
+	}
+
+	return result, nil
+}
+
 // GetByID - получение объекта по ID
 func (r *ObjectRepository) GetByID(id int) (*models.Object, error) {
 	var obj models.Object
 	query := `
         SELECT 
-            id, name, type, resource_type,
+            id, name, type, resource_type, parent_id,
             max_power_electricity_mw, max_power_electricity_kw,
             max_power_water_m3h, max_power_water_m3d,
-            description, created_at, updated_at
+            total_cells, description, created_at, updated_at
         FROM objects 
         WHERE id = $1
     `
@@ -125,10 +167,12 @@ func (r *ObjectRepository) GetByID(id int) (*models.Object, error) {
 		&obj.Name,
 		&obj.Type,
 		&obj.ResourceType,
+		&obj.ParentID,
 		&obj.MaxPowerElectricityMW,
 		&obj.MaxPowerElectricityKW,
 		&obj.MaxPowerWaterM3H,
 		&obj.MaxPowerWaterM3D,
+		&obj.TotalCells,
 		&obj.Description,
 		&obj.CreatedAt,
 		&obj.UpdatedAt,
@@ -148,10 +192,10 @@ func (r *ObjectRepository) GetByID(id int) (*models.Object, error) {
 func (r *ObjectRepository) GetByResourceType(resourceType string) ([]models.Object, error) {
 	rows, err := r.db.Query(`
         SELECT 
-            id, name, type, resource_type,
+            id, name, type, resource_type, parent_id,
             max_power_electricity_mw, max_power_electricity_kw,
             max_power_water_m3h, max_power_water_m3d,
-            description, created_at, updated_at
+            total_cells, description, created_at, updated_at
         FROM objects 
         WHERE resource_type = $1
         ORDER BY name
@@ -169,10 +213,12 @@ func (r *ObjectRepository) GetByResourceType(resourceType string) ([]models.Obje
 			&obj.Name,
 			&obj.Type,
 			&obj.ResourceType,
+			&obj.ParentID,
 			&obj.MaxPowerElectricityMW,
 			&obj.MaxPowerElectricityKW,
 			&obj.MaxPowerWaterM3H,
 			&obj.MaxPowerWaterM3D,
+			&obj.TotalCells,
 			&obj.Description,
 			&obj.CreatedAt,
 			&obj.UpdatedAt,
@@ -198,18 +244,20 @@ func (r *ObjectRepository) Update(id int, req *models.CreateObjectRequest) (*mod
             name = $1, 
             type = $2, 
             resource_type = $3,
-            max_power_electricity_mw = $4, 
-            max_power_electricity_kw = $5,
-            max_power_water_m3h = $6, 
-            max_power_water_m3d = $7,
-            description = $8,
+            parent_id = $4,
+            max_power_electricity_mw = $5, 
+            max_power_electricity_kw = $6,
+            max_power_water_m3h = $7, 
+            max_power_water_m3d = $8,
+            total_cells = $9,
+            description = $10,
             updated_at = CURRENT_TIMESTAMP
-        WHERE id = $9
+        WHERE id = $11
         RETURNING 
-            id, name, type, resource_type,
+            id, name, type, resource_type, parent_id,
             max_power_electricity_mw, max_power_electricity_kw,
             max_power_water_m3h, max_power_water_m3d,
-            description, created_at, updated_at
+            total_cells, description, created_at, updated_at
     `
 
 	err := r.db.QueryRow(
@@ -217,10 +265,12 @@ func (r *ObjectRepository) Update(id int, req *models.CreateObjectRequest) (*mod
 		req.Name,
 		req.Type,
 		req.ResourceType,
+		req.ParentID,
 		mw,
 		kw,
 		m3h,
 		m3d,
+		req.TotalCells,
 		req.Description,
 		id,
 	).Scan(
@@ -228,10 +278,12 @@ func (r *ObjectRepository) Update(id int, req *models.CreateObjectRequest) (*mod
 		&object.Name,
 		&object.Type,
 		&object.ResourceType,
+		&object.ParentID,
 		&object.MaxPowerElectricityMW,
 		&object.MaxPowerElectricityKW,
 		&object.MaxPowerWaterM3H,
 		&object.MaxPowerWaterM3D,
+		&object.TotalCells,
 		&object.Description,
 		&object.CreatedAt,
 		&object.UpdatedAt,
@@ -266,13 +318,102 @@ func (r *ObjectRepository) Delete(id int) error {
 	return nil
 }
 
-// CheckRelatedTC - проверяет, есть ли связанные ТУ с объектом (НОВЫЙ МЕТОД)
+// CheckRelatedTC - проверяет, есть ли связанные ТУ с объектом
 func (r *ObjectRepository) CheckRelatedTC(objectID int, count *int) error {
 	query := `SELECT COUNT(*) FROM technical_conditions WHERE object_id = $1`
 	err := r.db.QueryRow(query, objectID).Scan(count)
 	if err != nil {
 		return fmt.Errorf("ошибка при проверке связанных ТУ: %w", err)
 	}
+	return nil
+}
+
+// getCellStats - вспомогательный метод для подсчета занятых/свободных ячеек
+func (r *ObjectRepository) getCellStats(objectID int, totalCells int) (occupied, available int) {
+	var occupiedCount int
+	err := r.db.QueryRow(`
+        SELECT COUNT(DISTINCT cell_number) 
+        FROM technical_conditions 
+        WHERE object_id = $1 AND status = 'active'
+    `, objectID).Scan(&occupiedCount)
+
+	if err != nil {
+		occupiedCount = 0
+	}
+
+	occupied = occupiedCount
+	available = totalCells - occupied
+	if available < 0 {
+		available = 0
+	}
+	return
+}
+
+// GetAvailableCells - возвращает список свободных номеров ячеек
+func (r *ObjectRepository) GetAvailableCells(objectID int) ([]int, error) {
+	// Получаем объект
+	object, err := r.GetByID(objectID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Для подстанций ячеек нет
+	if object.Type == "substation" {
+		return []int{}, nil
+	}
+
+	// Получаем занятые ячейки
+	rows, err := r.db.Query(`
+        SELECT DISTINCT cell_number 
+        FROM technical_conditions 
+        WHERE object_id = $1 AND status = 'active'
+        ORDER BY cell_number
+    `, objectID)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка при получении занятых ячеек: %w", err)
+	}
+	defer rows.Close()
+
+	occupiedMap := make(map[int]bool)
+	for rows.Next() {
+		var cell int
+		if err := rows.Scan(&cell); err == nil {
+			occupiedMap[cell] = true
+		}
+	}
+
+	// Формируем список свободных ячеек
+	var available []int
+	for cell := 1; cell <= object.TotalCells; cell++ {
+		if !occupiedMap[cell] {
+			available = append(available, cell)
+		}
+	}
+
+	return available, nil
+}
+
+// UpdateTotalCells - увеличивает количество ячеек
+func (r *ObjectRepository) UpdateTotalCells(objectID int, additionalCells int) error {
+	result, err := r.db.Exec(`
+        UPDATE objects 
+        SET total_cells = total_cells + $1, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $2
+    `, additionalCells, objectID)
+
+	if err != nil {
+		return fmt.Errorf("ошибка при обновлении количества ячеек: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rowsAffected == 0 {
+		return fmt.Errorf("объект с ID %d не найден", objectID)
+	}
+
 	return nil
 }
 
@@ -284,15 +425,19 @@ func (r *ObjectRepository) GetObjectStats(id int) (*models.ObjectStats, error) {
 		return nil, err
 	}
 
-	// Получаем сумму мощностей активных ТУ по этому объекту
+	// Получаем сумму мощностей активных ТУ по этому объекту (в кВт)
 	var issuedPower float64
 	var activeCount int
 	var totalCount int
 
-	// Считаем активные ТУ и их мощность
 	err = r.db.QueryRow(`
         SELECT 
-            COALESCE(SUM(power_amount), 0) as issued_power,
+            COALESCE(SUM(
+                CASE 
+                    WHEN power_unit = 'mw' THEN power_amount * 1000
+                    ELSE power_amount
+                END
+            ), 0) as issued_power,
             COUNT(*) as active_count
         FROM technical_conditions 
         WHERE object_id = $1 AND status = 'active'
@@ -311,35 +456,16 @@ func (r *ObjectRepository) GetObjectStats(id int) (*models.ObjectStats, error) {
 		return nil, fmt.Errorf("ошибка при подсчете общего количества ТУ: %w", err)
 	}
 
-	// Определяем единицы отображения и общую мощность
-	var totalPower float64
-	var displayUnit string
-	var issuedPowerUnit string
-	var freePower float64
+	// Получаем статистику по ячейкам
+	occupiedCells, availableCells := r.getCellStats(id, object.TotalCells)
 
+	// Определяем общую мощность в кВт
+	var totalPower float64
 	switch object.ResourceType {
 	case "electricity":
-		// Для электричества используем кВт как базовую единицу
 		totalPower = object.MaxPowerElectricityKW
-		issuedPowerUnit = "кВт"
-
-		// Определяем удобную единицу для отображения
-		if totalPower >= 1000 {
-			displayUnit = "МВт"
-			totalPower = object.MaxPowerElectricityMW
-			issuedPower = issuedPower / 1000
-			freePower = totalPower - issuedPower
-		} else {
-			displayUnit = "кВт"
-			freePower = totalPower - issuedPower
-		}
-
 	case "water":
-		// Для воды используем м³/ч как базовую
 		totalPower = object.MaxPowerWaterM3H
-		issuedPowerUnit = "м³/ч"
-		displayUnit = "м³/ч"
-		freePower = totalPower - issuedPower
 	}
 
 	// Рассчитываем процент загрузки
@@ -351,19 +477,26 @@ func (r *ObjectRepository) GetObjectStats(id int) (*models.ObjectStats, error) {
 		}
 	}
 
+	// Определяем единицу отображения
+	displayUnit := "кВт"
+	if object.ResourceType == "water" {
+		displayUnit = "м³/ч"
+	}
+
 	stats := &models.ObjectStats{
-		ObjectID:        object.ID,
-		ObjectName:      object.Name,
-		ResourceType:    object.ResourceType,
-		TotalPower:      totalPower,
-		IssuedPower:     issuedPower,
-		IssuedPowerUnit: issuedPowerUnit,
-		FreePower:       freePower,
-		FreePowerUnit:   issuedPowerUnit,
-		UsagePercent:    usagePercent,
-		TotalTC:         totalCount,
-		ActiveTC:        activeCount,
-		DisplayUnit:     displayUnit,
+		ObjectID:       object.ID,
+		ObjectName:     object.Name,
+		ResourceType:   object.ResourceType,
+		TotalPower:     totalPower,
+		IssuedPower:    issuedPower,
+		FreePower:      totalPower - issuedPower,
+		UsagePercent:   usagePercent,
+		TotalTC:        totalCount,
+		ActiveTC:       activeCount,
+		TotalCells:     object.TotalCells,
+		OccupiedCells:  occupiedCells,
+		AvailableCells: availableCells,
+		DisplayUnit:    displayUnit,
 	}
 
 	return stats, nil
@@ -380,7 +513,6 @@ func (r *ObjectRepository) GetAllObjectsStats() ([]models.ObjectStats, error) {
 	for _, obj := range objects {
 		objStats, err := r.GetObjectStats(obj.ID)
 		if err != nil {
-			// Логируем ошибку, но продолжаем с другими объектами
 			continue
 		}
 		stats = append(stats, *objStats)
@@ -396,22 +528,113 @@ func (r *ObjectRepository) CheckObjectAvailability(objectID int, requiredPower f
 		return false, 0, err
 	}
 
-	// Конвертируем требуемую мощность в единицы объекта
-	var requiredInObjectUnit float64
-	switch stats.ResourceType {
-	case "electricity":
-		if powerUnit == "mw" {
-			requiredInObjectUnit = requiredPower * 1000 // МВт -> кВт
-		} else {
-			requiredInObjectUnit = requiredPower // кВт
+	// Конвертируем требуемую мощность в кВт (базовую единицу)
+	var requiredInKW float64
+	switch powerUnit {
+	case "mw":
+		requiredInKW = requiredPower * 1000
+	case "kw":
+		requiredInKW = requiredPower
+	case "m3h":
+		requiredInKW = requiredPower
+	case "m3d":
+		requiredInKW = requiredPower / 24
+	}
+
+	return stats.FreePower >= requiredInKW, stats.FreePower, nil
+}
+
+// GetChildren - получает все дочерние объекты (ТП/КРУ для подстанции)
+func (r *ObjectRepository) GetChildren(parentID int) ([]models.Object, error) {
+	rows, err := r.db.Query(`
+        SELECT 
+            id, name, type, resource_type, parent_id,
+            max_power_electricity_mw, max_power_electricity_kw,
+            max_power_water_m3h, max_power_water_m3d,
+            total_cells, description, created_at, updated_at
+        FROM objects 
+        WHERE parent_id = $1
+        ORDER BY name
+    `, parentID)
+	if err != nil {
+		return nil, fmt.Errorf("ошибка при получении дочерних объектов: %w", err)
+	}
+	defer rows.Close()
+
+	var objects []models.Object
+	for rows.Next() {
+		var obj models.Object
+		err := rows.Scan(
+			&obj.ID,
+			&obj.Name,
+			&obj.Type,
+			&obj.ResourceType,
+			&obj.ParentID,
+			&obj.MaxPowerElectricityMW,
+			&obj.MaxPowerElectricityKW,
+			&obj.MaxPowerWaterM3H,
+			&obj.MaxPowerWaterM3D,
+			&obj.TotalCells,
+			&obj.Description,
+			&obj.CreatedAt,
+			&obj.UpdatedAt,
+		)
+		if err != nil {
+			return nil, err
 		}
-	case "water":
-		if powerUnit == "m3d" {
-			requiredInObjectUnit = requiredPower / 24 // м³/сут -> м³/ч
+		objects = append(objects, obj)
+	}
+
+	return objects, nil
+}
+
+// GetChildrenOccupiedPower - получает суммарную мощность всех дочерних объектов
+func (r *ObjectRepository) GetChildrenOccupiedPower(parentID int) (float64, error) {
+	var totalPower float64
+
+	// Получаем все дочерние объекты
+	children, err := r.GetChildren(parentID)
+	if err != nil {
+		return 0, err
+	}
+
+	// Суммируем их максимальную мощность в кВт
+	for _, child := range children {
+		if child.ResourceType == "electricity" {
+			totalPower += child.MaxPowerElectricityKW
 		} else {
-			requiredInObjectUnit = requiredPower // м³/ч
+			totalPower += child.MaxPowerWaterM3H
 		}
 	}
 
-	return stats.FreePower >= requiredInObjectUnit, stats.FreePower, nil
+	return totalPower, nil
+}
+
+// CheckParentPowerAvailability - проверяет, достаточно ли мощности на родительской подстанции
+func (r *ObjectRepository) CheckParentPowerAvailability(parentID int, newPowerKW float64) (bool, float64, error) {
+	// Получаем родительский объект
+	parent, err := r.GetByID(parentID)
+	if err != nil {
+		return false, 0, err
+	}
+
+	// Получаем суммарную мощность всех дочерних объектов
+	occupiedPower, err := r.GetChildrenOccupiedPower(parentID)
+	if err != nil {
+		return false, 0, err
+	}
+
+	// Получаем общую мощность родителя в кВт
+	var parentTotalPower float64
+	if parent.ResourceType == "electricity" {
+		parentTotalPower = parent.MaxPowerElectricityKW
+	} else {
+		parentTotalPower = parent.MaxPowerWaterM3H
+	}
+
+	// Проверяем, не превысит ли новый объект лимит
+	freePower := parentTotalPower - occupiedPower
+	available := freePower >= newPowerKW
+
+	return available, freePower, nil
 }

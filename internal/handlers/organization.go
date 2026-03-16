@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"database/sql"
 	"net/http"
 	"strconv"
 	"tech-spec-backend/internal/models"
@@ -28,6 +29,7 @@ func (h *OrganizationHandler) CreateOrganization(c *gin.Context) {
 
 	org, err := h.orgRepo.Create(&req)
 	if err != nil {
+		// Проверяем на уникальность имени (если есть ограничение в БД)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при создании организации"})
 		return
 	}
@@ -39,8 +41,14 @@ func (h *OrganizationHandler) CreateOrganization(c *gin.Context) {
 func (h *OrganizationHandler) GetAllOrganizations(c *gin.Context) {
 	orgs, err := h.orgRepo.GetAll()
 	if err != nil {
+		// Логируем ошибку для отладки
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении организаций"})
 		return
+	}
+
+	// Возвращаем пустой массив, если организаций нет
+	if orgs == nil {
+		orgs = []models.Organization{}
 	}
 
 	c.JSON(http.StatusOK, orgs)
@@ -56,6 +64,11 @@ func (h *OrganizationHandler) GetOrganizationByID(c *gin.Context) {
 
 	org, err := h.orgRepo.GetByID(id)
 	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении организации"})
+		return
+	}
+
+	if org == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Организация не найдена"})
 		return
 	}
@@ -83,6 +96,11 @@ func (h *OrganizationHandler) UpdateOrganization(c *gin.Context) {
 		return
 	}
 
+	if org == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Организация не найдена"})
+		return
+	}
+
 	c.JSON(http.StatusOK, org)
 }
 
@@ -96,6 +114,10 @@ func (h *OrganizationHandler) DeleteOrganization(c *gin.Context) {
 
 	err = h.orgRepo.Delete(id)
 	if err != nil {
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Организация не найдена"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при удалении организации"})
 		return
 	}

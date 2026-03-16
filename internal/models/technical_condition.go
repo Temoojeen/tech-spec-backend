@@ -10,9 +10,10 @@ type TechnicalCondition struct {
 	Organization   string     `json:"organization_name,omitempty"`
 	ObjectID       int        `json:"object_id"`
 	ObjectName     string     `json:"object_name,omitempty"`
-	ObjectType     string     `json:"object_type,omitempty"` // Тип объекта для дополнительной информации
-	ResourceType   string     `json:"resource_type"`         // "electricity" или "water"
-	TCType         string     `json:"tc_type"`               // "temporary" или "permanent"
+	ObjectType     string     `json:"object_type,omitempty"`
+	CellNumber     int        `json:"cell_number"`   // Номер ячейки (1-12)
+	ResourceType   string     `json:"resource_type"` // "electricity" или "water"
+	TCType         string     `json:"tc_type"`       // "temporary" или "permanent"
 	TCNumber       string     `json:"tc_number"`
 	PowerAmount    float64    `json:"power_amount"` // Количество в указанных единицах
 	PowerUnit      string     `json:"power_unit"`   // "kw", "mw", "m3h", "m3d"
@@ -29,6 +30,7 @@ type TechnicalCondition struct {
 type CreateTCRequest struct {
 	OrganizationID int        `json:"organization_id" binding:"required"`
 	ObjectID       int        `json:"object_id" binding:"required"`
+	CellNumber     int        `json:"cell_number" binding:"required,min=1"`
 	ResourceType   string     `json:"resource_type" binding:"required,oneof=electricity water"`
 	TCType         string     `json:"tc_type" binding:"required,oneof=temporary permanent"`
 	TCNumber       string     `json:"tc_number" binding:"required"`
@@ -44,6 +46,7 @@ type CreateTCRequest struct {
 type UpdateTCRequest struct {
 	OrganizationID *int       `json:"organization_id,omitempty"`
 	ObjectID       *int       `json:"object_id,omitempty"`
+	CellNumber     *int       `json:"cell_number,omitempty" binding:"omitempty,min=1"`
 	ResourceType   *string    `json:"resource_type,omitempty" binding:"omitempty,oneof=electricity water"`
 	TCType         *string    `json:"tc_type,omitempty" binding:"omitempty,oneof=temporary permanent"`
 	TCNumber       *string    `json:"tc_number,omitempty"`
@@ -107,8 +110,8 @@ func (tc *TechnicalCondition) GetPowerDisplay() (float64, string) {
 	return tc.PowerAmount, tc.PowerUnit
 }
 
-// ValidateTCPUponit - проверяет соответствие единицы измерения типу ресурса
-func ValidateTCPUponit(resourceType, powerUnit string) bool {
+// ValidateTCPowerUnit - проверяет соответствие единицы измерения типу ресурса (ИСПРАВЛЕНО)
+func ValidateTCPowerUnit(resourceType, powerUnit string) bool {
 	switch resourceType {
 	case "electricity":
 		return powerUnit == "mw" || powerUnit == "kw"
@@ -131,7 +134,7 @@ func GetAvailableUnitsForResource(resourceType string) []string {
 	}
 }
 
-// GetUnitDisplayName - возвращает отображаемое название единицы измерения (ОСТАВЛЯЕМ ЗДЕСЬ)
+// GetUnitDisplayName - возвращает отображаемое название единицы измерения
 func GetUnitDisplayName(unit string) string {
 	switch unit {
 	case "mw":

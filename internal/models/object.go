@@ -5,40 +5,67 @@ import "time"
 type Object struct {
 	ID                    int       `json:"id"`
 	Name                  string    `json:"name"`
-	Type                  string    `json:"type"`          // "substation", "tp", "kru"
-	ResourceType          string    `json:"resource_type"` // "electricity" или "water"
+	Type                  string    `json:"type"`                // "substation", "tp", "kru"
+	ResourceType          string    `json:"resource_type"`       // "electricity" или "water"
+	ParentID              *int      `json:"parent_id,omitempty"` // ID подстанции для ТП/КРУ
 	MaxPowerElectricityMW float64   `json:"max_power_electricity_mw,omitempty"`
 	MaxPowerElectricityKW float64   `json:"max_power_electricity_kw,omitempty"`
 	MaxPowerWaterM3H      float64   `json:"max_power_water_m3h,omitempty"`
 	MaxPowerWaterM3D      float64   `json:"max_power_water_m3d,omitempty"`
+	TotalCells            int       `json:"total_cells"` // Общее количество ячеек (для ТП/КРУ)
 	Description           string    `json:"description,omitempty"`
 	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt             time.Time `json:"updated_at"`
+}
+
+// ObjectWithStats - объект со статистикой (для отображения в списке)
+type ObjectWithStats struct {
+	Object
+	AvailableCells int     `json:"available_cells"` // Свободные ячейки
+	OccupiedCells  int     `json:"occupied_cells"`  // Занятые ячейки
+	OccupiedPower  float64 `json:"occupied_power"`  // Занятая мощность в кВт
+	FreePower      float64 `json:"free_power"`      // Свободная мощность в кВт
+	FreePowerUnit  string  `json:"free_power_unit"` // Единица измерения свободной мощности
+}
+
+// ObjectWithPower - объект с информацией о занятой мощности
+type ObjectWithPower struct {
+	Object
+	OccupiedPower float64 `json:"occupied_power"` // Занятая мощность в кВт
+	FreePower     float64 `json:"free_power"`     // Свободная мощность в кВт
 }
 
 type CreateObjectRequest struct {
 	Name         string  `json:"name" binding:"required"`
 	Type         string  `json:"type" binding:"required,oneof=substation tp kru"`
 	ResourceType string  `json:"resource_type" binding:"required,oneof=electricity water"`
+	ParentID     *int    `json:"parent_id,omitempty"` // Для ТП/КРУ указываем ID подстанции
 	PowerValue   float64 `json:"power_value" binding:"required,min=0.01"`
 	PowerUnit    string  `json:"power_unit" binding:"required,oneof=mw kw m3h m3d"`
+	TotalCells   int     `json:"total_cells" binding:"min=0"` // Для ТП/КРУ указываем количество ячеек
 	Description  string  `json:"description,omitempty"`
+}
+
+// AddCellsRequest - запрос на добавление ячеек
+type AddCellsRequest struct {
+	AdditionalCells int `json:"additional_cells" binding:"required,min=1"`
 }
 
 // ObjectStats - статистика по объекту (загруженность)
 type ObjectStats struct {
-	ObjectID        int     `json:"object_id"`
-	ObjectName      string  `json:"object_name"`
-	ResourceType    string  `json:"resource_type"`
-	TotalPower      float64 `json:"total_power"`       // Общая мощность объекта
-	IssuedPower     float64 `json:"issued_power"`      // Выданная мощность
-	IssuedPowerUnit string  `json:"issued_power_unit"` // Единица измерения выданной мощности
-	FreePower       float64 `json:"free_power"`        // Свободная мощность
-	FreePowerUnit   string  `json:"free_power_unit"`   // Единица измерения свободной мощности
-	UsagePercent    float64 `json:"usage_percent"`     // Процент загрузки
-	TotalTC         int     `json:"total_tc"`          // Всего ТУ
-	ActiveTC        int     `json:"active_tc"`         // Активных ТУ
-	DisplayUnit     string  `json:"display_unit"`      // Единица для отображения (МВт, кВт, м³/ч, м³/сут)
+	ObjectID       int     `json:"object_id"`
+	ObjectName     string  `json:"object_name"`
+	ResourceType   string  `json:"resource_type"`
+	TotalPower     float64 `json:"total_power"`     // Общая мощность объекта в кВт
+	IssuedPower    float64 `json:"issued_power"`    // Выданная мощность в кВт
+	FreePower      float64 `json:"free_power"`      // Свободная мощность в кВт
+	UsagePercent   float64 `json:"usage_percent"`   // Процент загрузки
+	TotalTC        int     `json:"total_tc"`        // Всего ТУ
+	ActiveTC       int     `json:"active_tc"`       // Активных ТУ
+	TotalCells     int     `json:"total_cells"`     // Всего ячеек (для ТП/КРУ)
+	OccupiedCells  int     `json:"occupied_cells"`  // Занятых ячеек
+	AvailableCells int     `json:"available_cells"` // Свободных ячеек
+	DisplayUnit    string  `json:"display_unit"`    // Единица для отображения
 }
 
 // GetDisplayPower - возвращает мощность в удобном для отображения формате

@@ -53,18 +53,32 @@ func main() {
 	}
 	log.Println("✅ Администратор проверен/создан")
 
+	// Создаем тестовые организации (опционально)
+	if err := createTestOrganizations(db); err != nil {
+		log.Printf("Предупреждение: не удалось создать тестовые организации: %v", err)
+	}
+
 	// Создаем репозитории
 	userRepo := repository.NewUserRepository(db)
 	orgRepo := repository.NewOrganizationRepository(db)
 	objectRepo := repository.NewObjectRepository(db)
 	tcRepo := repository.NewTechnicalConditionRepository(db)
+	configRepo := repository.NewConfigRepository(db) // Новый репозиторий для конфигурации
+
+	// Инициализируем глобальные настройки системы (36 МВт)
+	if err := configRepo.InitSystemConfig(36.0); err != nil {
+		log.Printf("Предупреждение: не удалось инициализировать настройки системы: %v", err)
+	} else {
+		log.Println("✅ Глобальные настройки системы инициализированы (36 МВт)")
+	}
 
 	// Создаем обработчики
 	authHandler := handlers.NewAuthHandler(userRepo)
 	userHandler := handlers.NewUserHandler(userRepo)
 	orgHandler := handlers.NewOrganizationHandler(orgRepo)
-	objectHandler := handlers.NewObjectHandler(objectRepo)
+	objectHandler := handlers.NewObjectHandler(objectRepo, configRepo) // Обновлен с configRepo
 	tcHandler := handlers.NewTechnicalConditionHandler(tcRepo, orgRepo, objectRepo)
+	configHandler := handlers.NewConfigHandler(configRepo, objectRepo) // Новый обработчик
 
 	// Запускаем периодическое обновление статусов ТУ
 	go func() {
@@ -122,15 +136,17 @@ func main() {
 				adminUsers.DELETE("/:id", userHandler.DeleteUser)
 			}
 
-			// Управление организациями (только админ)
-			adminOrgs := protected.Group("/organizations")
-			adminOrgs.Use(middleware.AdminMiddleware())
+			// Управление организациями - все могут читать, только админ изменять
+			organizations := protected.Group("/organizations")
 			{
-				adminOrgs.GET("/", orgHandler.GetAllOrganizations)
-				adminOrgs.GET("/:id", orgHandler.GetOrganizationByID)
-				adminOrgs.POST("/", orgHandler.CreateOrganization)
-				adminOrgs.PUT("/:id", orgHandler.UpdateOrganization)
-				adminOrgs.DELETE("/:id", orgHandler.DeleteOrganization)
+				// GET запросы доступны всем аутентифицированным пользователям
+				organizations.GET("/", orgHandler.GetAllOrganizations)
+				organizations.GET("/:id", orgHandler.GetOrganizationByID)
+
+				// POST, PUT, DELETE только для админа
+				organizations.POST("/", middleware.AdminMiddleware(), orgHandler.CreateOrganization)
+				organizations.PUT("/:id", middleware.AdminMiddleware(), orgHandler.UpdateOrganization)
+				organizations.DELETE("/:id", middleware.AdminMiddleware(), orgHandler.DeleteOrganization)
 			}
 
 			// Объекты - все могут читать, только админ может изменять
@@ -139,8 +155,13 @@ func main() {
 				objects.GET("/", objectHandler.GetAllObjects)
 				objects.GET("/:id", objectHandler.GetObjectByID)
 				objects.GET("/:id/stats", objectHandler.GetObjectStats)
+				objects.GET("/:id/available-cells", objectHandler.GetAvailableCells)
+				objects.GET("/:id/children", objectHandler.GetObjectChildren)
+				objects.GET("/by-resource-type", objectHandler.GetObjectsByResourceType)
+				objects.GET("/:id/summary", objectHandler.GetObjectSummary)
 
 				objects.POST("/", middleware.AdminMiddleware(), objectHandler.CreateObject)
+				objects.POST("/:id/add-cells", middleware.AdminMiddleware(), objectHandler.AddCells)
 				objects.PUT("/:id", middleware.AdminMiddleware(), objectHandler.UpdateObject)
 				objects.DELETE("/:id", middleware.AdminMiddleware(), objectHandler.DeleteObject)
 			}
@@ -149,11 +170,28 @@ func main() {
 			tc := protected.Group("/technical-conditions")
 			{
 				tc.GET("", tcHandler.GetAllTC)
+				tc.GET("/stats", tcHandler.GetTCStats)
+				tc.GET("/expiring", tcHandler.GetExpiringTC)
 				tc.GET("/:id", tcHandler.GetTCByID)
+				tc.GET("/object/:objectId", tcHandler.GetObjectTC)
+				tc.GET("/object/:objectId/cell/:cellNumber", tcHandler.GetCellInfo)
+
 				tc.POST("", middleware.AdminMiddleware(), tcHandler.CreateTC)
 				tc.PUT("/:id", middleware.AdminMiddleware(), tcHandler.UpdateTC)
 				tc.DELETE("/:id", middleware.AdminMiddleware(), tcHandler.DeleteTC)
 			}
+
+			// НОВОЕ: Управление мощностью системы (только админ)
+			powerManagement := protected.Group("/power-management")
+			powerManagement.Use(middleware.AdminMiddleware())
+			{
+				powerManagement.GET("/stats", configHandler.GetSystemStats)
+				powerManagement.GET("/allocation", configHandler.GetAllocatedPower)
+				powerManagement.POST("/substation/update", configHandler.UpdateSubstationPower)
+			}
+
+			// Дополнительные маршруты для проверки
+			protected.GET("/check-availability", objectHandler.CheckAvailability)
 		}
 	}
 
@@ -196,10 +234,12 @@ CREATE TABLE IF NOT EXISTS objects (
     name VARCHAR(200) UNIQUE NOT NULL,
     type VARCHAR(50) NOT NULL CHECK (type IN ('substation', 'tp', 'kru')),
     resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('electricity', 'water')),
+    parent_id INTEGER REFERENCES objects(id) ON DELETE SET NULL,
     max_power_electricity_mw DECIMAL(10, 2),
     max_power_electricity_kw DECIMAL(10, 2),
     max_power_water_m3h DECIMAL(10, 2),
     max_power_water_m3d DECIMAL(10, 2),
+    total_cells INTEGER DEFAULT 0,
     description TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -210,6 +250,7 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
     id SERIAL PRIMARY KEY,
     organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
     object_id INTEGER REFERENCES objects(id) ON DELETE CASCADE,
+    cell_number INTEGER NOT NULL CHECK (cell_number > 0),
     tc_type VARCHAR(20) NOT NULL CHECK (tc_type IN ('temporary', 'permanent')),
     resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('electricity', 'water')),
     tc_number VARCHAR(50) NOT NULL,
@@ -222,8 +263,26 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
     notes TEXT,
     created_by INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(object_id, cell_number, status)
 );`
+
+	// НОВОЕ: Таблица для глобальных настроек системы
+	systemConfigTable := `
+CREATE TABLE IF NOT EXISTS system_config (
+    id SERIAL PRIMARY KEY,
+    total_power_mw DECIMAL(10, 2) NOT NULL,
+    total_power_kw DECIMAL(10, 2) NOT NULL,
+    reserved_power_mw DECIMAL(10, 2) DEFAULT 0,
+    reserved_power_kw DECIMAL(10, 2) DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Добавляем запись по умолчанию, если таблица пуста
+INSERT INTO system_config (total_power_mw, total_power_kw)
+SELECT 36, 36000
+WHERE NOT EXISTS (SELECT 1 FROM system_config);
+`
 
 	indexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_tc_organization ON technical_conditions(organization_id);`,
@@ -231,10 +290,18 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
 		`CREATE INDEX IF NOT EXISTS idx_tc_resource_type ON technical_conditions(resource_type);`,
 		`CREATE INDEX IF NOT EXISTS idx_tc_type ON technical_conditions(tc_type);`,
 		`CREATE INDEX IF NOT EXISTS idx_tc_dates ON technical_conditions(issue_date, expiry_date);`,
+		`CREATE INDEX IF NOT EXISTS idx_tc_object_cell ON technical_conditions(object_id, cell_number);`,
+		`CREATE INDEX IF NOT EXISTS idx_objects_parent ON objects(parent_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_objects_resource_type ON objects(resource_type);`,
 	}
 
-	tables := []string{usersTable, organizationsTable, objectsTable, technicalConditionsTable}
+	tables := []string{
+		usersTable,
+		organizationsTable,
+		objectsTable,
+		technicalConditionsTable,
+		systemConfigTable, // Добавлена новая таблица
+	}
 
 	for _, table := range tables {
 		if _, err := db.Exec(table); err != nil {
@@ -284,5 +351,44 @@ func createDefaultAdmin(db *sql.DB) error {
 	}
 
 	log.Println("✅ Создан администратор по умолчанию: tc_admin@sez.com")
+	return nil
+}
+
+// --- Создание тестовых организаций ---
+func createTestOrganizations(db *sql.DB) error {
+	var count int
+	err := db.QueryRow(`SELECT COUNT(*) FROM organizations`).Scan(&count)
+	if err != nil {
+		return err
+	}
+
+	if count > 0 {
+		log.Println("Организации уже существуют, пропускаем создание")
+		return nil
+	}
+
+	organizations := []struct {
+		name string
+		bin  string
+	}{
+		{"ООО 'ЭнергоСтрой'", "7701234567"},
+		{"АО 'Водоканал'", "7707654321"},
+		{"ТОО 'ПромЭнерго'", "7801122334"},
+		{"ИП Иванов", "1234567890"},
+		{"ООО 'ТехноСервис'", "7712345678"},
+	}
+
+	for _, org := range organizations {
+		_, err = db.Exec(`
+			INSERT INTO organizations (name, bin, created_at, updated_at)
+			VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		`, org.name, org.bin)
+		if err != nil {
+			log.Printf("Ошибка при создании организации %s: %v", org.name, err)
+			continue
+		}
+	}
+
+	log.Println("✅ Созданы тестовые организации")
 	return nil
 }
