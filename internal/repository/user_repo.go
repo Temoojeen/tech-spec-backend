@@ -52,10 +52,10 @@ func (r *UserRepository) Create(user *models.CreateUserRequest) (*models.User, e
 	return &newUser, nil
 }
 
-// Получение пользователя по username или email (ИСПРАВЛЕНО)
+// Получение пользователя по username или email
 func (r *UserRepository) GetByUsername(username string) (*models.User, error) {
 	var user models.User
-	// Теперь ищем и по username, и по email
+	// Ищем и по username, и по email
 	query := `
         SELECT id, username, password_hash, email, role, organization_name, created_at, updated_at
         FROM users WHERE username = $1 OR email = $1
@@ -73,7 +73,7 @@ func (r *UserRepository) GetByUsername(username string) (*models.User, error) {
 	return &user, nil
 }
 
-// Получение пользователя по email (новая функция)
+// Получение пользователя по email
 func (r *UserRepository) GetByEmail(email string) (*models.User, error) {
 	var user models.User
 	query := `
@@ -146,7 +146,19 @@ func (r *UserRepository) GetByID(id int) (*models.User, error) {
 	return &user, nil
 }
 
-// Update обновляет данные пользователя
+// GetUsernameByID - получает только username пользователя по ID (для отображения создателя ТУ)
+func (r *UserRepository) GetUsernameByID(id int) (string, error) {
+	var username string
+	err := r.db.QueryRow(`SELECT username FROM users WHERE id = $1`, id).Scan(&username)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", nil // Пользователь не найден, возвращаем пустую строку
+		}
+		return "", err
+	}
+	return username, nil
+}
+
 // Update обновляет данные пользователя
 func (r *UserRepository) Update(id int, user *models.UpdateUserRequest) (*models.User, error) {
 	var updatedUser models.User

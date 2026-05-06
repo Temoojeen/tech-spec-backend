@@ -16,7 +16,7 @@ func NewTechnicalConditionRepository(db *sql.DB) *TechnicalConditionRepository {
 }
 
 // Create - создание ТУ
-func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, createdBy int) (*models.TechnicalCondition, error) {
+func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, createdBy int, documentFilePath string) (*models.TechnicalCondition, error) {
 	// Проверяем, свободна ли ячейка
 	var occupied int
 	err := r.db.QueryRow(`
@@ -47,11 +47,11 @@ func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, create
 	query := `
         INSERT INTO technical_conditions 
         (organization_id, object_id, cell_number, tc_type, resource_type, tc_number, 
-         power_amount, power_unit, issue_date, expiry_date, document_link, notes, created_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         power_amount, power_unit, issue_date, expiry_date, document_link, document_file, notes, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         RETURNING id, organization_id, object_id, cell_number, tc_type, resource_type, tc_number, 
                   power_amount, power_unit, issue_date, expiry_date, status, 
-                  document_link, notes, created_by, created_at, updated_at
+                  document_link, document_file, notes, created_by, created_at, updated_at
     `
 
 	err = r.db.QueryRow(
@@ -67,6 +67,7 @@ func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, create
 		tc.IssueDate,
 		tc.ExpiryDate,
 		tc.DocumentLink,
+		documentFilePath,
 		tc.Notes,
 		createdBy,
 	).Scan(
@@ -83,6 +84,7 @@ func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, create
 		&condition.ExpiryDate,
 		&condition.Status,
 		&condition.DocumentLink,
+		&condition.DocumentFile,
 		&condition.Notes,
 		&condition.CreatedBy,
 		&condition.CreatedAt,
@@ -108,6 +110,13 @@ func (r *TechnicalConditionRepository) Create(tc *models.CreateTCRequest, create
 		condition.ObjectType = objType
 	}
 
+	// Получаем имя создателя
+	var createdByName string
+	err = r.db.QueryRow("SELECT username FROM users WHERE id = $1", condition.CreatedBy).Scan(&createdByName)
+	if err == nil {
+		condition.CreatedByName = createdByName
+	}
+
 	return &condition, nil
 }
 
@@ -124,11 +133,13 @@ func (r *TechnicalConditionRepository) GetAll(filter *models.TCFilter) ([]models
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
-            tc.document_link, tc.notes,
-            tc.created_by, tc.created_at, tc.updated_at
+            tc.document_link, COALESCE(tc.document_file, '') as document_file, tc.notes,
+            tc.created_by, COALESCE(u.username, '') as created_by_name,
+            tc.created_at, tc.updated_at
         FROM technical_conditions tc
         JOIN organizations o ON tc.organization_id = o.id
-        LEFT JOIN objects obj ON tc.object_id = obj.id
+        JOIN objects obj ON tc.object_id = obj.id
+        LEFT JOIN users u ON tc.created_by = u.id
         WHERE 1=1
     `
 	args := []interface{}{}
@@ -224,8 +235,10 @@ func (r *TechnicalConditionRepository) GetAll(filter *models.TCFilter) ([]models
 			&tc.ExpiryDate,
 			&tc.Status,
 			&tc.DocumentLink,
+			&tc.DocumentFile,
 			&tc.Notes,
 			&tc.CreatedBy,
+			&tc.CreatedByName,
 			&tc.CreatedAt,
 			&tc.UpdatedAt,
 		)
@@ -252,11 +265,13 @@ func (r *TechnicalConditionRepository) GetByID(id int) (*models.TechnicalConditi
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
-            tc.document_link, tc.notes,
-            tc.created_by, tc.created_at, tc.updated_at
+            tc.document_link, COALESCE(tc.document_file, '') as document_file, tc.notes,
+            tc.created_by, COALESCE(u.username, '') as created_by_name,
+            tc.created_at, tc.updated_at
         FROM technical_conditions tc
         JOIN organizations o ON tc.organization_id = o.id
-        LEFT JOIN objects obj ON tc.object_id = obj.id
+        JOIN objects obj ON tc.object_id = obj.id
+        LEFT JOIN users u ON tc.created_by = u.id
         WHERE tc.id = $1
     `
 
@@ -277,8 +292,10 @@ func (r *TechnicalConditionRepository) GetByID(id int) (*models.TechnicalConditi
 		&tc.ExpiryDate,
 		&tc.Status,
 		&tc.DocumentLink,
+		&tc.DocumentFile,
 		&tc.Notes,
 		&tc.CreatedBy,
+		&tc.CreatedByName,
 		&tc.CreatedAt,
 		&tc.UpdatedAt,
 	)
@@ -291,6 +308,58 @@ func (r *TechnicalConditionRepository) GetByID(id int) (*models.TechnicalConditi
 	}
 
 	return &tc, nil
+}
+
+// GetByIDWithDetails - получение ТУ с полной информацией об организации и объекте
+func (r *TechnicalConditionRepository) GetByIDWithDetails(id int) (*models.TCDetails, error) {
+	tc, err := r.GetByID(id)
+	if err != nil {
+		return nil, err
+	}
+
+	details := &models.TCDetails{
+		TechnicalCondition: *tc,
+	}
+
+	// Получаем детальную информацию об организации
+	var org models.Organization
+	var bin, address, contactPerson, contactPhone sql.NullString
+	err = r.db.QueryRow(`
+		SELECT id, name, bin, address, contact_person, contact_phone, created_at, updated_at
+		FROM organizations WHERE id = $1
+	`, tc.OrganizationID).Scan(
+		&org.ID, &org.Name, &bin, &address, &contactPerson, &contactPhone,
+		&org.CreatedAt, &org.UpdatedAt,
+	)
+	if err == nil {
+		org.BIN = getStringValue(bin)
+		org.Address = getStringValue(address)
+		org.ContactPerson = getStringValue(contactPerson)
+		org.ContactPhone = getStringValue(contactPhone)
+		details.OrganizationDetails = &org
+	}
+
+	// Получаем детальную информацию об объекте
+	var obj models.Object
+	err = r.db.QueryRow(`
+		SELECT 
+			id, name, type, resource_type, parent_id,
+			max_power_electricity_mw, max_power_electricity_kw,
+			max_power_water_m3h, max_power_water_m3d,
+			total_cells, description, created_at, updated_at
+		FROM objects WHERE id = $1
+	`, tc.ObjectID).Scan(
+		&obj.ID, &obj.Name, &obj.Type, &obj.ResourceType, &obj.ParentID,
+		&obj.MaxPowerElectricityMW, &obj.MaxPowerElectricityKW,
+		&obj.MaxPowerWaterM3H, &obj.MaxPowerWaterM3D,
+		&obj.TotalCells, &obj.Description,
+		&obj.CreatedAt, &obj.UpdatedAt,
+	)
+	if err == nil {
+		details.ObjectDetails = &obj
+	}
+
+	return details, nil
 }
 
 // GetByObjectID - получение ТУ по ID объекта
@@ -320,11 +389,13 @@ func (r *TechnicalConditionRepository) GetByCellNumber(objectID int, cellNumber 
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
-            tc.document_link, tc.notes,
-            tc.created_by, tc.created_at, tc.updated_at
+            tc.document_link, COALESCE(tc.document_file, '') as document_file, tc.notes,
+            tc.created_by, COALESCE(u.username, '') as created_by_name,
+            tc.created_at, tc.updated_at
         FROM technical_conditions tc
         JOIN organizations o ON tc.organization_id = o.id
-        LEFT JOIN objects obj ON tc.object_id = obj.id
+        JOIN objects obj ON tc.object_id = obj.id
+        LEFT JOIN users u ON tc.created_by = u.id
         WHERE tc.object_id = $1 AND tc.cell_number = $2 AND tc.status = 'active'
     `
 
@@ -345,8 +416,10 @@ func (r *TechnicalConditionRepository) GetByCellNumber(objectID int, cellNumber 
 		&tc.ExpiryDate,
 		&tc.Status,
 		&tc.DocumentLink,
+		&tc.DocumentFile,
 		&tc.Notes,
 		&tc.CreatedBy,
+		&tc.CreatedByName,
 		&tc.CreatedAt,
 		&tc.UpdatedAt,
 	)
@@ -362,7 +435,7 @@ func (r *TechnicalConditionRepository) GetByCellNumber(objectID int, cellNumber 
 }
 
 // Update - обновление ТУ
-func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest) (*models.TechnicalCondition, error) {
+func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest, documentFilePath string) (*models.TechnicalCondition, error) {
 	// Проверяем, свободна ли новая ячейка (если она изменилась)
 	var currentCell int
 	err := r.db.QueryRow(`SELECT cell_number FROM technical_conditions WHERE id = $1`, id).Scan(&currentCell)
@@ -393,11 +466,12 @@ func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest
         SET organization_id = $1, object_id = $2, cell_number = $3, tc_type = $4, 
             resource_type = $5, tc_number = $6, power_amount = $7, 
             power_unit = $8, issue_date = $9, expiry_date = $10, 
-            document_link = $11, notes = $12, updated_at = CURRENT_TIMESTAMP
-        WHERE id = $13
+            document_link = $11, document_file = COALESCE($12, document_file), 
+            notes = $13, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $14
         RETURNING id, organization_id, object_id, cell_number, tc_type, resource_type, tc_number, 
                   power_amount, power_unit, issue_date, expiry_date, status, 
-                  document_link, notes, created_by, created_at, updated_at
+                  document_link, document_file, notes, created_by, created_at, updated_at
     `
 
 	err = r.db.QueryRow(
@@ -413,6 +487,7 @@ func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest
 		tc.IssueDate,
 		tc.ExpiryDate,
 		tc.DocumentLink,
+		documentFilePath, // Если пустая строка, COALESCE оставит старый файл
 		tc.Notes,
 		id,
 	).Scan(
@@ -429,6 +504,7 @@ func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest
 		&condition.ExpiryDate,
 		&condition.Status,
 		&condition.DocumentLink,
+		&condition.DocumentFile,
 		&condition.Notes,
 		&condition.CreatedBy,
 		&condition.CreatedAt,
@@ -455,6 +531,13 @@ func (r *TechnicalConditionRepository) Update(id int, tc *models.CreateTCRequest
 	if err == nil {
 		condition.ObjectName = objName
 		condition.ObjectType = objType
+	}
+
+	// Получаем имя создателя
+	var createdByName string
+	err = r.db.QueryRow("SELECT username FROM users WHERE id = $1", condition.CreatedBy).Scan(&createdByName)
+	if err == nil {
+		condition.CreatedByName = createdByName
 	}
 
 	return &condition, nil
@@ -499,6 +582,23 @@ func (r *TechnicalConditionRepository) UpdateExpiredStatus() error {
         AND status = 'active'
     `)
 	return err
+}
+
+// GetDocumentFilePath - получает путь к файлу документа
+func (r *TechnicalConditionRepository) GetDocumentFilePath(id int) (string, error) {
+	var filePath string
+	err := r.db.QueryRow(`
+		SELECT COALESCE(document_file, '') FROM technical_conditions WHERE id = $1
+	`, id).Scan(&filePath)
+
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", fmt.Errorf("ТУ с ID %d не найдено", id)
+		}
+		return "", err
+	}
+
+	return filePath, nil
 }
 
 // GetStats - получение статистики по ТУ
@@ -576,11 +676,13 @@ func (r *TechnicalConditionRepository) GetExpiringTC(days int) ([]models.Technic
             tc.tc_type, tc.resource_type, tc.tc_number, 
             tc.power_amount, tc.power_unit,
             tc.issue_date, tc.expiry_date, tc.status, 
-            tc.document_link, tc.notes,
-            tc.created_by, tc.created_at, tc.updated_at
+            tc.document_link, COALESCE(tc.document_file, '') as document_file, tc.notes,
+            tc.created_by, COALESCE(u.username, '') as created_by_name,
+            tc.created_at, tc.updated_at
         FROM technical_conditions tc
         JOIN organizations o ON tc.organization_id = o.id
-        LEFT JOIN objects obj ON tc.object_id = obj.id
+        JOIN objects obj ON tc.object_id = obj.id
+        LEFT JOIN users u ON tc.created_by = u.id
         WHERE tc.tc_type = 'temporary' 
         AND tc.status = 'active'
         AND tc.expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE + $1::integer
@@ -613,8 +715,10 @@ func (r *TechnicalConditionRepository) GetExpiringTC(days int) ([]models.Technic
 			&tc.ExpiryDate,
 			&tc.Status,
 			&tc.DocumentLink,
+			&tc.DocumentFile,
 			&tc.Notes,
 			&tc.CreatedBy,
+			&tc.CreatedByName,
 			&tc.CreatedAt,
 			&tc.UpdatedAt,
 		)

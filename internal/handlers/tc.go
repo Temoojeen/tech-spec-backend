@@ -1,10 +1,17 @@
 package handlers
 
 import (
+	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"tech-spec-backend/internal/models"
 	"tech-spec-backend/internal/repository"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -31,7 +38,8 @@ func NewTechnicalConditionHandler(
 func (h *TechnicalConditionHandler) CreateTC(c *gin.Context) {
 	var req models.CreateTCRequest
 
-	if err := c.ShouldBindJSON(&req); err != nil {
+	// Принимаем multipart/form-data
+	if err := c.ShouldBind(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -72,21 +80,17 @@ func (h *TechnicalConditionHandler) CreateTC(c *gin.Context) {
 		return
 	}
 
-	// Проверяем, что объект не является подстанцией (ТУ выдаются на ячейки ТП/КРУ)
+	// Проверяем, что объект не является подстанцией
 	if object.Type == "substation" {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "ТУ нельзя выдать напрямую на подстанцию. Выберите ТП или КРУ",
+			"error": "ТУ нельзя выдать напрямую на подстанцию. Выберите ТП, КРУ, ВЛ или КЛ",
 		})
 		return
 	}
 
-	// Проверяем, что номер ячейки в допустимых пределах
-	if req.CellNumber < 1 || req.CellNumber > object.TotalCells {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":           "Недопустимый номер ячейки",
-			"available_range": []int{1, object.TotalCells},
-		})
-		return
+	// Для ВЛ и КЛ ячейка не требуется, устанавливаем 0
+	if object.Type == "vl" || object.Type == "kl" {
+		req.CellNumber = 0
 	}
 
 	// Проверяем доступность мощности на объекте
@@ -110,25 +114,52 @@ func (h *TechnicalConditionHandler) CreateTC(c *gin.Context) {
 		return
 	}
 
-	// Проверяем, свободна ли ячейка
-	existingTC, err := h.tcRepo.GetByCellNumber(req.ObjectID, req.CellNumber)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при проверке ячейки"})
+	// Проверяем ячейку только для ТП и КРУ
+	if object.Type == "tp" || object.Type == "kru" {
+		// Проверяем, что номер ячейки в допустимых пределах
+		if req.CellNumber < 1 || req.CellNumber > object.TotalCells {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":           "Недопустимый номер ячейки",
+				"available_range": []int{1, object.TotalCells},
+			})
+			return
+		}
+
+		// Проверяем, свободна ли ячейка
+		existingTC, err := h.tcRepo.GetByCellNumber(req.ObjectID, req.CellNumber)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при проверке ячейки"})
+			return
+		}
+		if existingTC != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":       "Ячейка уже занята",
+				"cell":        req.CellNumber,
+				"tc_number":   existingTC.TCNumber,
+				"expiry_date": existingTC.ExpiryDate,
+			})
+			return
+		}
+	}
+
+	// Проверяем наличие PDF файла (обязательно)
+	if req.DocumentFile == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Необходимо прикрепить PDF файл с техническими условиями"})
 		return
 	}
-	if existingTC != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":       "Ячейка уже занята",
-			"cell":        req.CellNumber,
-			"tc_number":   existingTC.TCNumber,
-			"expiry_date": existingTC.ExpiryDate,
-		})
+
+	// Сохраняем PDF файл
+	documentFilePath, err := h.saveUploadedFile(req.DocumentFile, "tc")
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при сохранении файла: " + err.Error()})
 		return
 	}
 
 	userID := c.GetInt("userID")
-	tc, err := h.tcRepo.Create(&req, userID)
+	tc, err := h.tcRepo.Create(&req, userID, documentFilePath)
 	if err != nil {
+		// Удаляем сохранённый файл если создание ТУ не удалось
+		os.Remove(documentFilePath)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -152,7 +183,6 @@ func (h *TechnicalConditionHandler) GetAllTC(c *gin.Context) {
 		Search:       search,
 	}
 
-	// Парсим числовые параметры
 	if objectID != "" {
 		if id, err := strconv.Atoi(objectID); err == nil {
 			filter.ObjectID = id
@@ -190,6 +220,23 @@ func (h *TechnicalConditionHandler) GetTCByID(c *gin.Context) {
 	c.JSON(http.StatusOK, tc)
 }
 
+// GetTCDetails - получение детальной информации о ТУ
+func (h *TechnicalConditionHandler) GetTCDetails(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Неверный ID"})
+		return
+	}
+
+	details, err := h.tcRepo.GetByIDWithDetails(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ТУ не найдено"})
+		return
+	}
+
+	c.JSON(http.StatusOK, details)
+}
+
 // UpdateTC - обновление ТУ
 func (h *TechnicalConditionHandler) UpdateTC(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
@@ -199,7 +246,9 @@ func (h *TechnicalConditionHandler) UpdateTC(c *gin.Context) {
 	}
 
 	var req models.CreateTCRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+
+	// Принимаем multipart/form-data
+	if err := c.ShouldBind(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -237,22 +286,51 @@ func (h *TechnicalConditionHandler) UpdateTC(c *gin.Context) {
 	// Проверяем, что объект не является подстанцией
 	if object.Type == "substation" {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "ТУ нельзя выдать напрямую на подстанцию. Выберите ТП или КРУ",
+			"error": "ТУ нельзя выдать напрямую на подстанцию. Выберите ТП, КРУ, ВЛ или КЛ",
 		})
 		return
 	}
 
-	// Проверяем, что номер ячейки в допустимых пределах
-	if req.CellNumber < 1 || req.CellNumber > object.TotalCells {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":           "Недопустимый номер ячейки",
-			"available_range": []int{1, object.TotalCells},
-		})
-		return
+	// Для ВЛ и КЛ ячейка не требуется, устанавливаем 0
+	if object.Type == "vl" || object.Type == "kl" {
+		req.CellNumber = 0
 	}
 
-	tc, err := h.tcRepo.Update(id, &req)
+	// Проверяем ячейку только для ТП и КРУ
+	if object.Type == "tp" || object.Type == "kru" {
+		// Проверяем, что номер ячейки в допустимых пределах
+		if req.CellNumber < 1 || req.CellNumber > object.TotalCells {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":           "Недопустимый номер ячейки",
+				"available_range": []int{1, object.TotalCells},
+			})
+			return
+		}
+	}
+
+	// Обработка PDF файла (опционально при обновлении)
+	var documentFilePath string
+	if req.DocumentFile != nil {
+		// Сохраняем новый файл
+		documentFilePath, err = h.saveUploadedFile(req.DocumentFile, "tc")
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при сохранении файла: " + err.Error()})
+			return
+		}
+
+		// Удаляем старый файл если он был
+		oldFilePath, _ := h.tcRepo.GetDocumentFilePath(id)
+		if oldFilePath != "" {
+			os.Remove(oldFilePath)
+		}
+	}
+
+	tc, err := h.tcRepo.Update(id, &req, documentFilePath)
 	if err != nil {
+		// Удаляем новый файл если обновление не удалось
+		if documentFilePath != "" {
+			os.Remove(documentFilePath)
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -268,6 +346,12 @@ func (h *TechnicalConditionHandler) DeleteTC(c *gin.Context) {
 		return
 	}
 
+	// Удаляем файл документа перед удалением записи
+	filePath, _ := h.tcRepo.GetDocumentFilePath(id)
+	if filePath != "" {
+		os.Remove(filePath)
+	}
+
 	err = h.tcRepo.Delete(id)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -275,6 +359,81 @@ func (h *TechnicalConditionHandler) DeleteTC(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "ТУ удалено"})
+}
+
+// DownloadDocument - скачивание PDF документа ТУ
+func (h *TechnicalConditionHandler) DownloadDocument(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Неверный ID"})
+		return
+	}
+
+	// Получаем путь к файлу
+	filePath, err := h.tcRepo.GetDocumentFilePath(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Документ не найден"})
+		return
+	}
+
+	if filePath == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Документ не прикреплён"})
+		return
+	}
+
+	// Проверяем существование файла
+	if _, err := os.Stat(filePath); os.IsNotExist(err) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Файл документа не найден на сервере"})
+		return
+	}
+
+	// Получаем информацию о ТУ для имени файла
+	tc, err := h.tcRepo.GetByID(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ТУ не найдено"})
+		return
+	}
+
+	// Формируем безопасное имя файла
+	safeFileName := fmt.Sprintf("TU_%s_%s.pdf",
+		sanitizeFileName(tc.TCNumber),
+		sanitizeFileName(tc.Organization),
+	)
+
+	// Отдаём файл
+	c.FileAttachment(filePath, safeFileName)
+}
+
+// ViewDocument - просмотр PDF документа ТУ в браузере (inline)
+func (h *TechnicalConditionHandler) ViewDocument(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Неверный ID"})
+		return
+	}
+
+	// Получаем путь к файлу
+	filePath, err := h.tcRepo.GetDocumentFilePath(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Документ не найден"})
+		return
+	}
+
+	if filePath == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Документ не прикреплён"})
+		return
+	}
+
+	// Проверяем существование файла
+	if _, err := os.Stat(filePath); os.IsNotExist(err) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Файл документа не найден на сервере"})
+		return
+	}
+
+	// Отдаём файл для просмотра в браузере (inline)
+	c.Header("Content-Type", "application/pdf")
+	c.Header("Content-Disposition", "inline")
+	c.File(filePath)
 }
 
 // GetTCStats - получение статистики по ТУ
@@ -343,6 +502,18 @@ func (h *TechnicalConditionHandler) GetCellInfo(c *gin.Context) {
 		return
 	}
 
+	// Для ВЛ и КЛ ячеек нет
+	if object.Type == "vl" || object.Type == "kl" || object.Type == "substation" {
+		c.JSON(http.StatusOK, gin.H{
+			"object_id":   objectID,
+			"object_name": object.Name,
+			"cell_number": 0,
+			"status":      "no_cells",
+			"message":     "Данный тип объекта не имеет ячеек",
+		})
+		return
+	}
+
 	// Проверяем, что ячейка существует
 	if cellNumber < 1 || cellNumber > object.TotalCells {
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -405,7 +576,6 @@ func (h *TechnicalConditionHandler) CheckPowerAvailability(c *gin.Context) {
 		return
 	}
 
-	// Также получаем информацию о свободных ячейках
 	availableCells, _ := h.objectRepo.GetAvailableCells(objectID)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -414,4 +584,65 @@ func (h *TechnicalConditionHandler) CheckPowerAvailability(c *gin.Context) {
 		"unit":            models.GetUnitDisplayName(powerUnit),
 		"available_cells": availableCells,
 	})
+}
+
+// saveUploadedFile - сохраняет загруженный файл и возвращает путь
+func (h *TechnicalConditionHandler) saveUploadedFile(file *multipart.FileHeader, prefix string) (string, error) {
+	// Создаём директорию если не существует
+	uploadDir := filepath.Join("uploads", prefix)
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		return "", fmt.Errorf("не удалось создать директорию для загрузки: %w", err)
+	}
+
+	// Генерируем уникальное имя файла
+	timestamp := time.Now().UnixNano()
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	if ext != ".pdf" {
+		return "", fmt.Errorf("разрешены только PDF файлы")
+	}
+
+	fileName := fmt.Sprintf("%s_%d%s", prefix, timestamp, ext)
+	filePath := filepath.Join(uploadDir, fileName)
+
+	// Открываем исходный файл
+	src, err := file.Open()
+	if err != nil {
+		return "", fmt.Errorf("не удалось открыть загруженный файл: %w", err)
+	}
+	defer src.Close()
+
+	// Создаём целевой файл
+	dst, err := os.Create(filePath)
+	if err != nil {
+		return "", fmt.Errorf("не удалось создать файл: %w", err)
+	}
+	defer dst.Close()
+
+	// Копируем содержимое
+	if _, err := io.Copy(dst, src); err != nil {
+		return "", fmt.Errorf("не удалось сохранить файл: %w", err)
+	}
+
+	return filePath, nil
+}
+
+// sanitizeFileName - очищает строку для использования в имени файла
+func sanitizeFileName(name string) string {
+	replacer := strings.NewReplacer(
+		" ", "_",
+		"\"", "",
+		"'", "",
+		"\\", "",
+		"/", "_",
+		":", "_",
+		"*", "_",
+		"?", "_",
+		"<", "_",
+		">", "_",
+		"|", "_",
+		"&", "_",
+		"%", "_",
+		"#", "_",
+	)
+	return replacer.Replace(name)
 }

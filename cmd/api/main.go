@@ -76,9 +76,9 @@ func main() {
 	authHandler := handlers.NewAuthHandler(userRepo)
 	userHandler := handlers.NewUserHandler(userRepo)
 	orgHandler := handlers.NewOrganizationHandler(orgRepo)
-	objectHandler := handlers.NewObjectHandler(objectRepo, configRepo) // Обновлен с configRepo
+	objectHandler := handlers.NewObjectHandler(objectRepo, configRepo)
 	tcHandler := handlers.NewTechnicalConditionHandler(tcRepo, orgRepo, objectRepo)
-	configHandler := handlers.NewConfigHandler(configRepo, objectRepo) // Новый обработчик
+	configHandler := handlers.NewConfigHandler(configRepo, objectRepo)
 
 	// Запускаем периодическое обновление статусов ТУ
 	go func() {
@@ -99,12 +99,15 @@ func main() {
 	router := gin.Default()
 	router.RedirectTrailingSlash = false
 
+	// Увеличиваем максимальный размер загружаемого файла (20 МБ для PDF)
+	router.MaxMultipartMemory = 20 << 20 // 20 MB
+
 	// Настраиваем CORS для фронтенда
 	router.Use(cors.New(cors.Config{
 		AllowOrigins:     []string{"http://localhost:3000"},
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
-		ExposeHeaders:    []string{"Content-Length"},
+		ExposeHeaders:    []string{"Content-Length", "Content-Disposition"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
 	}))
@@ -169,13 +172,18 @@ func main() {
 			// ТУ - все могут читать, только админ может изменять
 			tc := protected.Group("/technical-conditions")
 			{
+				// Чтение доступно всем
 				tc.GET("", tcHandler.GetAllTC)
 				tc.GET("/stats", tcHandler.GetTCStats)
 				tc.GET("/expiring", tcHandler.GetExpiringTC)
 				tc.GET("/:id", tcHandler.GetTCByID)
+				tc.GET("/:id/details", tcHandler.GetTCDetails)       // НОВОЕ: детальная информация
+				tc.GET("/:id/document", tcHandler.DownloadDocument)  // Скачивание PDF
+				tc.GET("/:id/document/view", tcHandler.ViewDocument) // Просмотр PDF
 				tc.GET("/object/:objectId", tcHandler.GetObjectTC)
 				tc.GET("/object/:objectId/cell/:cellNumber", tcHandler.GetCellInfo)
 
+				// Изменение только для админа
 				tc.POST("", middleware.AdminMiddleware(), tcHandler.CreateTC)
 				tc.PUT("/:id", middleware.AdminMiddleware(), tcHandler.UpdateTC)
 				tc.DELETE("/:id", middleware.AdminMiddleware(), tcHandler.DeleteTC)
@@ -232,7 +240,7 @@ func createTablesIfNotExist(db *sql.DB) error {
 CREATE TABLE IF NOT EXISTS objects (
     id SERIAL PRIMARY KEY,
     name VARCHAR(200) UNIQUE NOT NULL,
-    type VARCHAR(50) NOT NULL CHECK (type IN ('substation', 'tp', 'kru')),
+    type VARCHAR(50) NOT NULL CHECK (type IN ('substation', 'tp', 'kru', 'vl', 'kl')),
     resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('electricity', 'water')),
     parent_id INTEGER REFERENCES objects(id) ON DELETE SET NULL,
     max_power_electricity_mw DECIMAL(10, 2),
@@ -250,7 +258,7 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
     id SERIAL PRIMARY KEY,
     organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
     object_id INTEGER REFERENCES objects(id) ON DELETE CASCADE,
-    cell_number INTEGER NOT NULL CHECK (cell_number > 0),
+    cell_number INTEGER NOT NULL CHECK (cell_number >= 0),
     tc_type VARCHAR(20) NOT NULL CHECK (tc_type IN ('temporary', 'permanent')),
     resource_type VARCHAR(20) NOT NULL CHECK (resource_type IN ('electricity', 'water')),
     tc_number VARCHAR(50) NOT NULL,
@@ -260,6 +268,7 @@ CREATE TABLE IF NOT EXISTS technical_conditions (
     expiry_date DATE,
     status VARCHAR(20) DEFAULT 'active' CHECK (status IN ('active', 'expired', 'cancelled')),
     document_link TEXT,
+    document_file TEXT,
     notes TEXT,
     created_by INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -284,6 +293,19 @@ SELECT 36, 36000
 WHERE NOT EXISTS (SELECT 1 FROM system_config);
 `
 
+	// Добавляем колонку document_file если её нет (миграция для существующих БД)
+	addDocumentFileColumn := `
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns 
+        WHERE table_name = 'technical_conditions' AND column_name = 'document_file'
+    ) THEN
+        ALTER TABLE technical_conditions ADD COLUMN document_file TEXT;
+    END IF;
+END $$;
+`
+
 	indexes := []string{
 		`CREATE INDEX IF NOT EXISTS idx_tc_organization ON technical_conditions(organization_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_tc_object ON technical_conditions(object_id);`,
@@ -300,7 +322,8 @@ WHERE NOT EXISTS (SELECT 1 FROM system_config);
 		organizationsTable,
 		objectsTable,
 		technicalConditionsTable,
-		systemConfigTable, // Добавлена новая таблица
+		systemConfigTable,
+		addDocumentFileColumn, // Добавляем миграцию
 	}
 
 	for _, table := range tables {

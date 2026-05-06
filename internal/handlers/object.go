@@ -82,8 +82,14 @@ func (h *ObjectHandler) CreateObject(c *gin.Context) {
 		req.ParentID = nil
 	}
 
+	// Для ВЛ и КЛ - parent_id и total_cells не нужны
+	if req.Type == "vl" || req.Type == "kl" {
+		req.TotalCells = 0
+		req.ParentID = nil
+	}
+
 	// Для ТП и КРУ проверяем наличие parent_id и количества ячеек
-	if req.Type != "substation" {
+	if req.Type == "tp" || req.Type == "kru" {
 		if req.ParentID == nil || *req.ParentID == 0 {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"error": "Для ТП и КРУ необходимо указать родительскую подстанцию",
@@ -259,28 +265,41 @@ func (h *ObjectHandler) GetAvailableCells(c *gin.Context) {
 		return
 	}
 
+	// Получаем статистику (нужна для всех типов объектов)
+	stats, err := h.objectRepo.GetObjectStats(id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении статистики"})
+		return
+	}
+
 	// Для подстанций ячеек нет
 	if object.Type == "substation" {
 		c.JSON(http.StatusOK, gin.H{
 			"available_cells": []int{},
-			"free_power":      0,
-			"free_power_unit": "кВт",
+			"free_power":      stats.FreePower,
+			"free_power_unit": stats.DisplayUnit,
 			"total_cells":     0,
 			"occupied_cells":  0,
 		})
 		return
 	}
 
-	cells, err := h.objectRepo.GetAvailableCells(id)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении списка ячеек"})
+	// Для ВЛ и КЛ — нет ячеек, но показываем свободную мощность
+	if object.Type == "vl" || object.Type == "kl" {
+		c.JSON(http.StatusOK, gin.H{
+			"available_cells": []int{},
+			"free_power":      stats.FreePower,
+			"free_power_unit": stats.DisplayUnit,
+			"total_cells":     0,
+			"occupied_cells":  0,
+		})
 		return
 	}
 
-	// Также возвращаем статистику для отображения информации о свободной мощности
-	stats, err := h.objectRepo.GetObjectStats(id)
+	// Для ТП/КРУ — получаем ячейки
+	cells, err := h.objectRepo.GetAvailableCells(id)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении статистики"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении списка ячеек"})
 		return
 	}
 
@@ -307,7 +326,7 @@ func (h *ObjectHandler) AddCells(c *gin.Context) {
 		return
 	}
 
-	// Проверяем, что объект существует и это не подстанция
+	// Проверяем, что объект существует и это ТП или КРУ
 	object, err := h.objectRepo.GetByID(id)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -318,9 +337,10 @@ func (h *ObjectHandler) AddCells(c *gin.Context) {
 		return
 	}
 
-	if object.Type == "substation" {
+	// Ячейки можно добавлять только к ТП и КРУ
+	if object.Type != "tp" && object.Type != "kru" {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Нельзя добавить ячейки к подстанции",
+			"error": "Нельзя добавить ячейки к данному типу объекта. Ячейки доступны только для ТП и КРУ",
 		})
 		return
 	}
@@ -475,8 +495,14 @@ func (h *ObjectHandler) UpdateObject(c *gin.Context) {
 		req.ParentID = nil
 	}
 
+	// Для ВЛ и КЛ - parent_id и total_cells не нужны
+	if req.Type == "vl" || req.Type == "kl" {
+		req.TotalCells = 0
+		req.ParentID = nil
+	}
+
 	// Для ТП и КРУ проверяем наличие parent_id и количества ячеек
-	if req.Type != "substation" {
+	if req.Type == "tp" || req.Type == "kru" {
 		if req.ParentID == nil || *req.ParentID == 0 {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"error": "Для ТП и КРУ необходимо указать родительскую подстанцию",
@@ -561,7 +587,7 @@ func (h *ObjectHandler) DeleteObject(c *gin.Context) {
 	children, err := h.objectRepo.GetChildren(id)
 	if err == nil && len(children) > 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Невозможно удалить подстанцию, так как у нее есть дочерние объекты",
+			"error": "Невозможно удалить объект, так как у него есть дочерние объекты",
 			"count": len(children),
 		})
 		return
@@ -650,7 +676,7 @@ func (h *ObjectHandler) GetObjectSummary(c *gin.Context) {
 
 	// Получаем свободные ячейки для ТП/КРУ
 	var availableCells []int
-	if object.Type != "substation" {
+	if object.Type == "tp" || object.Type == "kru" {
 		availableCells, _ = h.objectRepo.GetAvailableCells(id)
 	}
 

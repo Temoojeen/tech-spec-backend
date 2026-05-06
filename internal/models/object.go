@@ -37,12 +37,12 @@ type ObjectWithPower struct {
 
 type CreateObjectRequest struct {
 	Name         string  `json:"name" binding:"required"`
-	Type         string  `json:"type" binding:"required,oneof=substation tp kru"`
+	Type         string  `json:"type" binding:"required,oneof=substation tp kru vl kl"`
 	ResourceType string  `json:"resource_type" binding:"required,oneof=electricity water"`
-	ParentID     *int    `json:"parent_id,omitempty"` // Для ТП/КРУ указываем ID подстанции
+	ParentID     *int    `json:"parent_id,omitempty"`
 	PowerValue   float64 `json:"power_value" binding:"required,min=0.01"`
 	PowerUnit    string  `json:"power_unit" binding:"required,oneof=mw kw m3h m3d"`
-	TotalCells   int     `json:"total_cells" binding:"min=0"` // Для ТП/КРУ указываем количество ячеек
+	TotalCells   int     `json:"total_cells" binding:"min=0"`
 	Description  string  `json:"description,omitempty"`
 }
 

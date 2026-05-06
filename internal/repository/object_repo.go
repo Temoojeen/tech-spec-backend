@@ -521,7 +521,6 @@ func (r *ObjectRepository) GetAllObjectsStats() ([]models.ObjectStats, error) {
 	return stats, nil
 }
 
-// CheckObjectAvailability - проверяет доступность мощности на объекте
 func (r *ObjectRepository) CheckObjectAvailability(objectID int, requiredPower float64, powerUnit string) (bool, float64, error) {
 	stats, err := r.GetObjectStats(objectID)
 	if err != nil {
@@ -541,6 +540,7 @@ func (r *ObjectRepository) CheckObjectAvailability(objectID int, requiredPower f
 		requiredInKW = requiredPower / 24
 	}
 
+	// Для любого типа объекта проверяем свободную мощность
 	return stats.FreePower >= requiredInKW, stats.FreePower, nil
 }
 

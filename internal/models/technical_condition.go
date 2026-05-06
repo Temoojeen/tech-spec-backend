@@ -1,6 +1,7 @@
 package models
 
 import (
+	"mime/multipart"
 	"time"
 )
 
@@ -21,28 +22,48 @@ type TechnicalCondition struct {
 	ExpiryDate     *time.Time `json:"expiry_date,omitempty"`
 	Status         string     `json:"status"` // "active", "expired", "cancelled"
 	DocumentLink   string     `json:"document_link,omitempty"`
+	DocumentFile   string     `json:"document_file,omitempty"` // Путь к сохранённому PDF файлу
 	Notes          string     `json:"notes,omitempty"`
 	CreatedBy      int        `json:"created_by,omitempty"`
+	CreatedByName  string     `json:"created_by_name,omitempty"` // Имя пользователя кто создал
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type CreateTCRequest struct {
-	OrganizationID int        `json:"organization_id" binding:"required"`
-	ObjectID       int        `json:"object_id" binding:"required"`
-	CellNumber     int        `json:"cell_number" binding:"required,min=1"`
-	ResourceType   string     `json:"resource_type" binding:"required,oneof=electricity water"`
-	TCType         string     `json:"tc_type" binding:"required,oneof=temporary permanent"`
-	TCNumber       string     `json:"tc_number" binding:"required"`
-	PowerAmount    float64    `json:"power_amount" binding:"required,min=0.01"`
-	PowerUnit      string     `json:"power_unit" binding:"required,oneof=kw mw m3h m3d"`
-	IssueDate      time.Time  `json:"issue_date" binding:"required"`
-	ExpiryDate     *time.Time `json:"expiry_date"`
-	DocumentLink   string     `json:"document_link"`
-	Notes          string     `json:"notes"`
+	OrganizationID int                   `form:"organization_id" binding:"required"`
+	ObjectID       int                   `form:"object_id" binding:"required"`
+	CellNumber     int                   `form:"cell_number" binding:"min=0"`
+	ResourceType   string                `form:"resource_type" binding:"required,oneof=electricity water"`
+	TCType         string                `form:"tc_type" binding:"required,oneof=temporary permanent"`
+	TCNumber       string                `form:"tc_number" binding:"required"`
+	PowerAmount    float64               `form:"power_amount" binding:"required,min=0.01"`
+	PowerUnit      string                `form:"power_unit" binding:"required,oneof=kw mw m3h m3d"`
+	IssueDate      time.Time             `form:"issue_date" binding:"required" time_format:"2006-01-02"`
+	ExpiryDate     *time.Time            `form:"expiry_date" time_format:"2006-01-02"`
+	DocumentLink   string                `form:"document_link"`
+	DocumentFile   *multipart.FileHeader `form:"document_file"` // PDF файл (обязателен при создании)
+	Notes          string                `form:"notes"`
 }
 
-// UpdateTCRequest - для обновления ТУ (может быть частичное обновление)
+// Для обновления через форму (multipart)
+type UpdateTCFormRequest struct {
+	OrganizationID int                   `form:"organization_id" binding:"required"`
+	ObjectID       int                   `form:"object_id" binding:"required"`
+	CellNumber     int                   `form:"cell_number" binding:"required,min=1"`
+	ResourceType   string                `form:"resource_type" binding:"required,oneof=electricity water"`
+	TCType         string                `form:"tc_type" binding:"required,oneof=temporary permanent"`
+	TCNumber       string                `form:"tc_number" binding:"required"`
+	PowerAmount    float64               `form:"power_amount" binding:"required,min=0.01"`
+	PowerUnit      string                `form:"power_unit" binding:"required,oneof=kw mw m3h m3d"`
+	IssueDate      time.Time             `form:"issue_date" binding:"required" time_format:"2006-01-02"`
+	ExpiryDate     *time.Time            `form:"expiry_date" time_format:"2006-01-02"`
+	DocumentLink   string                `form:"document_link"`
+	DocumentFile   *multipart.FileHeader `form:"document_file"` // PDF файл (опционально при обновлении)
+	Notes          string                `form:"notes"`
+}
+
+// UpdateTCRequest - для обновления ТУ через JSON (может быть частичное обновление)
 type UpdateTCRequest struct {
 	OrganizationID *int       `json:"organization_id,omitempty"`
 	ObjectID       *int       `json:"object_id,omitempty"`
@@ -55,8 +76,16 @@ type UpdateTCRequest struct {
 	IssueDate      *time.Time `json:"issue_date,omitempty"`
 	ExpiryDate     *time.Time `json:"expiry_date,omitempty"`
 	DocumentLink   *string    `json:"document_link,omitempty"`
+	DocumentFile   string     `json:"document_file,omitempty"` // Путь к файлу
 	Notes          *string    `json:"notes,omitempty"`
 	Status         *string    `json:"status,omitempty" binding:"omitempty,oneof=active expired cancelled"`
+}
+
+// TCDetails - расширенная информация о ТУ для страницы просмотра
+type TCDetails struct {
+	TechnicalCondition
+	OrganizationDetails *Organization `json:"organization_details,omitempty"`
+	ObjectDetails       *Object       `json:"object_details,omitempty"`
 }
 
 // TCFilter - фильтры для запроса списка ТУ
@@ -110,7 +139,7 @@ func (tc *TechnicalCondition) GetPowerDisplay() (float64, string) {
 	return tc.PowerAmount, tc.PowerUnit
 }
 
-// ValidateTCPowerUnit - проверяет соответствие единицы измерения типу ресурса (ИСПРАВЛЕНО)
+// ValidateTCPowerUnit - проверяет соответствие единицы измерения типу ресурса
 func ValidateTCPowerUnit(resourceType, powerUnit string) bool {
 	switch resourceType {
 	case "electricity":
