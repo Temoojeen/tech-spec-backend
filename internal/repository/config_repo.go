@@ -13,7 +13,6 @@ func NewConfigRepository(db *sql.DB) *ConfigRepository {
 	return &ConfigRepository{db: db}
 }
 
-// InitSystemConfig - инициализирует глобальные настройки системы
 func (r *ConfigRepository) InitSystemConfig(totalPowerMW float64) error {
 	var count int
 	err := r.db.QueryRow(`SELECT COUNT(*) FROM system_config`).Scan(&count)
@@ -31,7 +30,6 @@ func (r *ConfigRepository) InitSystemConfig(totalPowerMW float64) error {
 	return nil
 }
 
-// GetSystemConfig - получает глобальные настройки
 func (r *ConfigRepository) GetSystemConfig() (*models.SystemConfig, error) {
 	var config models.SystemConfig
 	query := `
@@ -55,7 +53,32 @@ func (r *ConfigRepository) GetSystemConfig() (*models.SystemConfig, error) {
 	return &config, nil
 }
 
-// GetAllocatedPower - получает суммарную мощность, распределенную по подстанциям
+// UpdateTotalPower — обновление общей мощности компании
+func (r *ConfigRepository) UpdateTotalPower(totalPowerMW float64) (*models.SystemConfig, error) {
+	var config models.SystemConfig
+	query := `
+        UPDATE system_config
+        SET total_power_mw = $1, total_power_kw = $2, updated_at = CURRENT_TIMESTAMP
+        WHERE id = (SELECT id FROM system_config LIMIT 1)
+        RETURNING id, total_power_mw, total_power_kw, reserved_power_mw, reserved_power_kw, updated_at
+    `
+
+	err := r.db.QueryRow(query, totalPowerMW, totalPowerMW*1000).Scan(
+		&config.ID,
+		&config.TotalPowerMW,
+		&config.TotalPowerKW,
+		&config.ReservedPowerMW,
+		&config.ReservedPowerKW,
+		&config.UpdatedAt,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &config, nil
+}
+
 func (r *ConfigRepository) GetAllocatedPower() (float64, error) {
 	var total float64
 	query := `
@@ -67,16 +90,13 @@ func (r *ConfigRepository) GetAllocatedPower() (float64, error) {
 	return total, err
 }
 
-// CheckAndUpdateSubstationPower - проверяет и обновляет мощность подстанции
 func (r *ConfigRepository) CheckAndUpdateSubstationPower(substationID int, newPowerMW float64) (bool, float64, error) {
-	// Начинаем транзакцию
 	tx, err := r.db.Begin()
 	if err != nil {
 		return false, 0, err
 	}
 	defer tx.Rollback()
 
-	// Получаем текущую мощность подстанции
 	var currentPowerMW float64
 	err = tx.QueryRow(`
         SELECT max_power_electricity_mw 
@@ -88,7 +108,6 @@ func (r *ConfigRepository) CheckAndUpdateSubstationPower(substationID int, newPo
 		return false, 0, err
 	}
 
-	// Получаем глобальные настройки
 	var totalPowerMW float64
 	var allocatedPowerMW float64
 	err = tx.QueryRow(`SELECT total_power_mw FROM system_config LIMIT 1`).Scan(&totalPowerMW)
@@ -96,7 +115,6 @@ func (r *ConfigRepository) CheckAndUpdateSubstationPower(substationID int, newPo
 		return false, 0, err
 	}
 
-	// Получаем текущую распределенную мощность (исключая текущую подстанцию)
 	err = tx.QueryRow(`
         SELECT COALESCE(SUM(max_power_electricity_mw), 0)
         FROM objects
@@ -106,13 +124,11 @@ func (r *ConfigRepository) CheckAndUpdateSubstationPower(substationID int, newPo
 		return false, 0, err
 	}
 
-	// Проверяем, не превысит ли новый лимит общую мощность
 	newTotalAllocated := allocatedPowerMW + newPowerMW
 	if newTotalAllocated > totalPowerMW {
 		return false, totalPowerMW - allocatedPowerMW, nil
 	}
 
-	// Обновляем мощность подстанции
 	_, err = tx.Exec(`
         UPDATE objects 
         SET max_power_electricity_mw = $1,
@@ -133,17 +149,14 @@ func (r *ConfigRepository) CheckAndUpdateSubstationPower(substationID int, newPo
 	return true, totalPowerMW - (allocatedPowerMW + newPowerMW), nil
 }
 
-// GetSystemStats - получает статистику по системе
 func (r *ConfigRepository) GetSystemStats() (*models.SystemStats, error) {
 	stats := &models.SystemStats{}
 
-	// Общая мощность компании
 	err := r.db.QueryRow(`SELECT total_power_mw FROM system_config LIMIT 1`).Scan(&stats.TotalPowerMW)
 	if err != nil {
 		return nil, err
 	}
 
-	// Распределенная мощность
 	err = r.db.QueryRow(`
         SELECT COALESCE(SUM(max_power_electricity_mw), 0)
         FROM objects WHERE type = 'substation'
@@ -154,19 +167,16 @@ func (r *ConfigRepository) GetSystemStats() (*models.SystemStats, error) {
 
 	stats.FreePowerMW = stats.TotalPowerMW - stats.AllocatedPowerMW
 
-	// Количество подстанций
 	err = r.db.QueryRow(`SELECT COUNT(*) FROM objects WHERE type = 'substation'`).Scan(&stats.Substations)
 	if err != nil {
 		return nil, err
 	}
 
-	// Всего объектов
 	err = r.db.QueryRow(`SELECT COUNT(*) FROM objects`).Scan(&stats.TotalObjects)
 	if err != nil {
 		return nil, err
 	}
 
-	// Всего активных ТУ
 	err = r.db.QueryRow(`SELECT COUNT(*) FROM technical_conditions WHERE status = 'active'`).Scan(&stats.TotalActiveTC)
 	if err != nil {
 		return nil, err

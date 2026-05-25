@@ -20,7 +20,6 @@ func NewConfigHandler(configRepo *repository.ConfigRepository, objectRepo *repos
 	}
 }
 
-// GetSystemStats - получение статистики системы
 func (h *ConfigHandler) GetSystemStats(c *gin.Context) {
 	stats, err := h.configRepo.GetSystemStats()
 	if err != nil {
@@ -31,7 +30,6 @@ func (h *ConfigHandler) GetSystemStats(c *gin.Context) {
 	c.JSON(http.StatusOK, stats)
 }
 
-// UpdateSubstationPower - обновление мощности подстанции (перераспределение)
 func (h *ConfigHandler) UpdateSubstationPower(c *gin.Context) {
 	var req models.UpdateSubstationPowerRequest
 
@@ -40,7 +38,6 @@ func (h *ConfigHandler) UpdateSubstationPower(c *gin.Context) {
 		return
 	}
 
-	// Проверяем, что объект существует и является подстанцией
 	substation, err := h.objectRepo.GetByID(req.SubstationID)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Подстанция не найдена"})
@@ -52,7 +49,6 @@ func (h *ConfigHandler) UpdateSubstationPower(c *gin.Context) {
 		return
 	}
 
-	// Проверяем и обновляем мощность
 	success, freePower, err := h.configRepo.CheckAndUpdateSubstationPower(req.SubstationID, req.NewPowerMW)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при обновлении мощности"})
@@ -68,7 +64,6 @@ func (h *ConfigHandler) UpdateSubstationPower(c *gin.Context) {
 		return
 	}
 
-	// Получаем обновленную подстанцию
 	updatedSubstation, err := h.objectRepo.GetByID(req.SubstationID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении обновленных данных"})
@@ -82,9 +77,47 @@ func (h *ConfigHandler) UpdateSubstationPower(c *gin.Context) {
 	})
 }
 
-// GetAllocatedPower - получение информации о распределении мощности
+// UpdateTotalPower — обновление общей мощности компании
+func (h *ConfigHandler) UpdateTotalPower(c *gin.Context) {
+	var req struct {
+		TotalPowerMW float64 `json:"total_power_mw" binding:"required,min=0"`
+	}
+
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// Проверяем, что новая мощность не меньше уже распределённой
+	allocated, err := h.configRepo.GetAllocatedPower()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при проверке распределённой мощности"})
+		return
+	}
+
+	if req.TotalPowerMW < allocated {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":           "Нельзя установить общую мощность меньше уже распределённой",
+			"allocated_power": allocated,
+			"unit":            "МВт",
+		})
+		return
+	}
+
+	config, err := h.configRepo.UpdateTotalPower(req.TotalPowerMW)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при обновлении мощности компании"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":        "Общая мощность компании обновлена",
+		"total_power_mw": config.TotalPowerMW,
+		"free_power_mw":  config.TotalPowerMW - allocated,
+	})
+}
+
 func (h *ConfigHandler) GetAllocatedPower(c *gin.Context) {
-	// Получаем все подстанции
 	objects, err := h.objectRepo.GetAll()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении объектов"})
@@ -98,14 +131,12 @@ func (h *ConfigHandler) GetAllocatedPower(c *gin.Context) {
 		}
 	}
 
-	// Получаем глобальные настройки
 	config, err := h.configRepo.GetSystemConfig()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при получении настроек"})
 		return
 	}
 
-	// Получаем распределенную мощность
 	allocated, err := h.configRepo.GetAllocatedPower()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Ошибка при расчете распределенной мощности"})
